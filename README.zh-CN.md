@@ -36,7 +36,8 @@ sudo bash daemon/install.sh
 
 - 冷启动独显热插拔（`legion-dgpu on`）：`DLLA=1 at poll #1`，poll #4 枚举出 `10de:2d58`，外接 `2560x1440 @ 200 Hz` 与内建 `1920x1200 @ 165 Hz` HiDPI 同时点亮。
 - 无外屏冷启动护栏：**autostart-boot.sh** 等待 `boot_age >= 85` 秒，且上电期间临时清零 `debug.legioncpu.{hwp,hwpcheck}`，绕开 `66` 秒 `LegionCpuPower` `mp_rv_action (19/20)` 竞态，开机 `171.8` 秒自动进入 `D3cold`。
-- 拔外屏退 `0 W`（`D3cold`）与热拔插/按需唤醒：**LegionHybrid 0.3.2** 下拔掉外屏不重启 `WindowServer` 自动退回 `D3cold`；Metal 或 `OBS` 在 `530–533 ms` 唤醒，且 `D3cold` 下插回外接 DP 可恢复 `2560x1440 @ 200.0 Hz`（`nvaccel_iop_flip=1`、`iop_ok=52`）。
+- 拔外屏退 `0 W`（`D3cold`）与热拔插/按需唤醒：**LegionHybrid 0.3.2** 下拔掉外屏不重启 `WindowServer` 自动退回 `D3cold`；Metal 或 `OBS` 在 `530–533 ms` 唤醒，`D3cold` 下插回外接 DP（`on_count=1`）恢复 `2560x1440 @ 200.0 Hz`（`nvaccel_iop_flip=1`），D0 下实测拔插（`hpd_seq=4`）不再重复写入 `debug.nvaccelfb=4` 引发 `deliverModeChange()` 与 `WindowServer` ABBA 死锁。
+- 内核自动拉起快速启动与内屏桌面过渡：`xegfx=1` 在内核拉通 `stage=7`、`accelfb=1`、`iop=1` 且 `iop_ok_h4 > 0` 时，**autostart-boot.sh** 跳过重启 `WindowServer` 并写入 `debug.xegfx_auto_confirm=1` 清零 NVRAM 计数，**xegfx-displayd.m** 预切换内屏到 `1920x1200 @ 165 Hz` 并在启动前 40 秒单屏阶段避免误杀 Dock 壁纸窗口。
 - `D3cold` PM-gate 防死锁：**LegionHybrid 0.3.2** 追踪 `gNvPmClosed` / `gNvPmWaited`，当 `WindowServer` 或 `IOSurface` 缓存回收在 `D3cold` 期间进入 `nv_xnu_pm_enter()` 时在 `2.88` 秒内自动唤醒放行（硬件唤醒 `532 ms`），避免触发 `120` 秒 `watchdogd` 超时崩溃。
 - `D3cold` 关机前唤醒：**shutdown-quiesce.sh** 在 `SIGTERM` 检测到 `rtd3=3` 时先执行 `xegfx-displayd --wake-d0`，消除 `186` 秒 `watchdogd` 关机卡死（`D3cold` 下 `shutdown -r now` 约 `37` 秒完成重启）。
 - 基准与压测（`v0.5` 基线）：随航三屏拖动外屏 `198–199 FPS` / 内屏 `163.47 FPS`；Geekbench 7 Metal 核显 `12,075` / RTX 5070 `90,524`；`I-116` 45 秒负载 `23` 轮、`109 W` / `102 °C`，`0` 掉驱动。
