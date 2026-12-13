@@ -10,7 +10,19 @@ LOGDIR="$RUNS_DIR/$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$LOGDIR"
 exec > >(tee "$LOGDIR/desktop-on.log") 2>&1
 
+allow_backup=""
+[ -f /Library/GPUBundles/nvmtl-allow.txt ] && allow_backup=$(cat /Library/GPUBundles/nvmtl-allow.txt 2>/dev/null || true)
+restore_allow() {
+  if [ -n "$allow_backup" ] && ! printf '%s' "$allow_backup" | grep -q '# staging'; then
+    printf '%s\n' "$allow_backup" > /Library/GPUBundles/nvmtl-allow.txt
+  else
+    printf '# rung 3: everyone; -Name denies\n-SecurityAgent\n-loginwindow\n*\n!WindowServer\n' > /Library/GPUBundles/nvmtl-allow.txt
+  fi
+  chmod 644 /Library/GPUBundles/nvmtl-allow.txt
+}
+
 die() {
+  restore_allow 2>/dev/null || true
   echo "xegfx-desktop-on ERROR: $*" >&2
   exit 1
 }
@@ -25,22 +37,19 @@ if ! kmutil showloaded --list-only 2>/dev/null | grep -qE "org\.watchthelight\.X
 fi
 
 CUR=$(sysctl -n debug.xegfx_stage 2>/dev/null || echo 0)
-for s in 1 2 3 4 5 6 7; do
-  if [ "$CUR" -lt "$s" ]; then
-    echo "--> setting debug.xegfx_stage=$s"
-    sysctl -w "debug.xegfx_stage=$s"
-    for _ in $(seq 1 300); do
-      [ "$(sysctl -n debug.xegfx_running 2>/dev/null || echo 0)" = "0" ] && break
-      sleep 0.2
-    done
-    [ "$(sysctl -n debug.xegfx_running 2>/dev/null || echo 0)" = "0" ] || die "stage $s timed out"
-    CUR=$(sysctl -n debug.xegfx_stage 2>/dev/null || echo 0)
-  fi
-done
+if [ "$CUR" -lt 7 ]; then
+  echo "--> setting debug.xegfx_stage=7 (from $CUR)"
+  sysctl -w "debug.xegfx_stage=7"
+  for _ in $(seq 1 1200); do
+    [ "$(sysctl -n debug.xegfx_running 2>/dev/null || echo 0)" = "0" ] && break
+    sleep 0.05
+  done
+  [ "$(sysctl -n debug.xegfx_running 2>/dev/null || echo 0)" = "0" ] || die "stage 7 timed out"
+fi
 [ "$(sysctl -n debug.xegfx_stage 2>/dev/null)" = "7" ] || die "debug.xegfx_stage did not reach 7"
 
 echo "==> 2. Checking NMXAccel, XeGfxAGDC, and XeGfxIntelFramebuffer..."
-for _ in $(seq 1 20); do ioreg -r -c NMXAccel -d 1 | grep -q "NMXAccel" && break; sleep 0.25; done
+for _ in $(seq 1 80); do ioreg -r -c NMXAccel -d 1 | grep -q "NMXAccel" && break; sleep 0.05; done
 ioreg -r -c NMXAccel -d 1 | grep -q "NMXAccel" || die "NMXAccel not attached"
 kmutil showloaded --list-only 2>/dev/null | grep -qE "org\.watchthelight\.XeGfxAGDC[[:space:]]" || die "XeGfxAGDC is not loaded"
 if ! ioreg -r -c XeGfxIntelFramebuffer -d 2 | grep -q "display0"; then
@@ -50,18 +59,20 @@ nvram 7C436110-AB2A-4BBB-A880-FE41995C9F82:xeintelfb-starts=%00 2>/dev/null || t
 
 echo "==> 3. Enabling AGDC (xegfx_agdc + xegfx_agdc_k5)..."
 sysctl -w debug.xegfx_agdc=1
-for _ in $(seq 1 20); do
+for _ in $(seq 1 80); do
   [ "$(sysctl -n debug.xegfx_agdc 2>/dev/null || echo 0)" = "1" ] && break
-  sleep 0.25
+  sleep 0.05
 done
 [ "$(sysctl -n debug.xegfx_agdc 2>/dev/null || echo 0)" = "1" ] || die "debug.xegfx_agdc failed"
 sysctl -w debug.xegfx_agdc_k5=1
 
 echo "==> 4. Arming framebuffer and display-pipe transactions..."
 sysctl -w debug.xegfx_accelfb=1
-sleep 1
 sysctl -w debug.xegfx_accelfb=3
-sleep 1
+for _ in $(seq 1 40); do
+  [ "$(sysctl -n debug.xegfx_accelfb 2>/dev/null || echo 0)" = "1" ] && break
+  sleep 0.05
+done
 [ "$(sysctl -n debug.xegfx_accelfb 2>/dev/null || echo 0)" = "1" ] || die "accelerator did not arm"
 sysctl -w debug.xegfx_iop=1
 [ "$(sysctl -n debug.xegfx_iop 2>/dev/null || echo 0)" = "1" ] || die "debug.xegfx_iop did not stay 1"
@@ -105,8 +116,14 @@ sysctl debug.xegfx_stage debug.xegfx_agdc debug.xegfx_agdc_k5 debug.xegfx_accelf
 sync
 old=$(pgrep -x WindowServer | head -1 || true)
 killall WindowServer 2>/dev/null || true
-sleep 3
-now=$(pgrep -x WindowServer | head -1 || true)
+now=""
+for _ in $(seq 1 40); do
+  sleep 0.1
+  now=$(pgrep -x WindowServer | head -1 || true)
+  if [ -n "$now" ] && [ "$now" != "$old" ]; then
+    break
+  fi
+done
 if [ -z "$now" ] || [ "$now" = "$old" ]; then
   launchctl kickstart -k system/com.apple.WindowServer
 fi

@@ -132,29 +132,35 @@ cmd_on() {
     saved_xeflip=$(sysctl -n debug.nvaccel_xeflip 2>/dev/null || echo 0)
     if [ "$saved_xeflip" = "1" ]; then
         sysctl -w debug.nvaccel_xeflip=0 >/dev/null 2>&1 || true
-        sleep 1
+        sleep 0.05
     fi
     nvram -d 7C436110-AB2A-4BBB-A880-FE41995C9F82:nullmoth-nv-starts 2>/dev/null || true
     nvram -d nullmoth-nv-starts 2>/dev/null || true
     lh rescan
     local rc=7
-    for i in $(seq 1 25); do
+    for i in $(seq 1 80); do
         if lh nv 2>/dev/null && sysctl -n debug.legionhybrid_log | awk 'NF{line=$0} END{print line}' | grep -q ": yes"; then
             echo "RTX 5070 enumerated on PCI (poll #$i)" | tee -a "$LOG"
             rc=0
             break
         fi
-        sleep 0.2
+        sleep 0.05
     done
     if [ "$saved_xeflip" = "1" ]; then
         sysctl -w debug.nvaccel_xeflip=1 >/dev/null 2>&1 || true
     fi
-    sleep 2
+    for i in $(seq 1 20); do
+        if [ -n "$(sysctl -n debug.nvaccel_headless 2>/dev/null || echo "")" ]; then
+            break
+        fi
+        sleep 0.1
+    done
+    sleep 0.3
     restore_cpupower
     trap - EXIT
     if [ "$rc" -eq 0 ]; then
         local j hl iop iok ifail iflips
-        for j in $(seq 1 35); do
+        for j in $(seq 1 60); do
             hl=$(sysctl -n debug.nvaccel_headless 2>/dev/null || echo "")
             if [ "$hl" = "1" ]; then
                 echo "RTX 5070 in headless offload mode (no external display)" | tee -a "$LOG"
@@ -165,7 +171,7 @@ cmd_on() {
             if [ "$hl" = "0" ] && [ "$iop" = "1" ] && [ "$iok" -gt 0 ]; then
                 if [ "$(sysctl -n debug.nvaccel_iop_flip 2>/dev/null || echo 0)" != "1" ]; then
                     sysctl -w debug.nvaccel_iop_flip=1 >/dev/null 2>&1 || true
-                    sleep 2
+                    sleep 0.5
                     ifail=$(sysctl -n debug.nvaccel_iop_fail 2>/dev/null || echo 0)
                     if [ "$ifail" -gt 0 ]; then
                         sysctl -w debug.nvaccel_iop_flip=0 >/dev/null 2>&1 || true
@@ -177,7 +183,7 @@ cmd_on() {
                 fi
                 break
             fi
-            sleep 1
+            sleep 0.2
         done
     fi
     if [ "$rc" -eq 0 ]; then

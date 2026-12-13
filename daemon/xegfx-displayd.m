@@ -22,6 +22,7 @@
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <IOKit/IOKitLib.h>
+#import <IOKit/IOMessage.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #include <sys/sysctl.h>
 #include <sys/stat.h>
@@ -32,6 +33,7 @@
 #include <string.h>
 #include <time.h>
 #include <math.h>
+#include <notify.h>
 
 static const char *kLogPath        = "/Users/Shared/legion-diag/xegfx-displayd.log";
 static const char *kIdleCfgPath    = "/Library/XeGfx/desktop/oled-idle-sec";
@@ -77,8 +79,26 @@ static CFAbsoluteTime g_wedged_since = 0.0;
 static CFAbsoluteTime g_last_recover_at = 0.0;
 static uint32_t g_last_phys_sig = 0;
 static uid_t g_last_gui_uid = (uid_t)-1;
+static uint64_t g_wall_sig = 0;
+static bool g_wall_dirty = false;
+static bool g_wall_dirty_dock = true;
+static bool g_wall_boot_done = false;
+static bool g_boot_preswitched = false;
+static bool g_desktop_ready_seen = false;
+static CFAbsoluteTime g_wall_dirty_since = 0.0;
+static CFAbsoluteTime g_wall_overlay_since = 0.0;
+static CFAbsoluteTime g_last_wall_heal = 0.0;
+static int g_wall_heal_attempts = 0;
 static dispatch_source_t g_timer = nil;
 static uint64_t g_timer_ms = 1500;
+static CFAbsoluteTime g_burst_until = 0.0;
+static bool g_event_kick_queued = false;
+static IONotificationPortRef g_notify_port = NULL;
+static io_object_t g_res_interest = IO_OBJECT_NULL;
+static io_iterator_t g_nvfb_pub_it = IO_OBJECT_NULL;
+static io_iterator_t g_nvfb_term_it = IO_OBJECT_NULL;
+static io_iterator_t g_disp_pub_it = IO_OBJECT_NULL;
+static io_iterator_t g_disp_term_it = IO_OBJECT_NULL;
 
 static void dlog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void dlog(const char *fmt, ...) {
@@ -142,7 +162,7 @@ static long boot_age_sec(void) {
     return 999;
 }
 
-static pid_t find_windowserver_pid(void) {
+static pid_t find_proc_pid(const char *comm, uid_t uid_filter) {
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
     size_t sz = 0;
     if (sysctl(mib, 3, NULL, &sz, NULL, 0) != 0 || sz == 0) return 0;
@@ -153,7 +173,9 @@ static pid_t find_windowserver_pid(void) {
     if (sysctl(mib, 3, kp, &sz, NULL, 0) == 0) {
         size_t n = sz / sizeof(struct kinfo_proc);
         for (size_t i = 0; i < n; i++) {
-            if (strcmp(kp[i].kp_proc.p_comm, "WindowServer") == 0 && kp[i].kp_proc.p_pid > 0) {
+            if (kp[i].kp_proc.p_pid <= 0) continue;
+            if (uid_filter != (uid_t)-1 && kp[i].kp_eproc.e_ucred.cr_uid != uid_filter) continue;
+            if (strncmp(kp[i].kp_proc.p_comm, comm, MAXCOMLEN) == 0) {
                 found = kp[i].kp_proc.p_pid;
                 break;
             }
@@ -161,6 +183,14 @@ static pid_t find_windowserver_pid(void) {
     }
     free(kp);
     return found;
+}
+
+static pid_t find_windowserver_pid(void) {
+    return find_proc_pid("WindowServer", (uid_t)-1);
+}
+
+static bool gui_shell_ready(uid_t uid) {
+    return find_proc_pid("Dock", uid) > 0 && find_proc_pid("WallpaperAgent", uid) > 0;
 }
 
 static bool nv_fb_has_child_class(io_service_t fb, const char *className) {
@@ -429,15 +459,172 @@ static bool invoke_set_display_enabled(CGDirectDisplayID did, bool enable) {
     return (rc == 0);
 }
 
-static void refresh_dock_wallpapers(const char *reason) {
+static void refresh_wallpapers_ex(const char *reason, bool includeDock) {
     uid_t cuid = console_gui_uid();
     if (cuid < 500) return;
-    char cmd[192];
+    char dockCmd[64] = "";
+    if (includeDock) {
+        /* Dock can ignore SIGTERM for ~15s right after login while holding a stale layer-2006 1280x800 Wallpaper overlay. */
+        snprintf(dockCmd, sizeof(dockCmd), "; /usr/bin/pkill -KILL -u %u -x Dock >/dev/null 2>&1", (unsigned)cuid);
+    }
+    char cmd[448];
     snprintf(cmd, sizeof(cmd),
-             "/usr/bin/pkill -u %u -x Dock >/dev/null 2>&1; /usr/bin/pkill -u %u -x WallpaperAgent >/dev/null 2>&1",
-             (unsigned)cuid, (unsigned)cuid);
+             "/usr/bin/pkill -KILL -u %u -x WallpaperImageExtension >/dev/null 2>&1; "
+             "/usr/bin/pkill -KILL -u %u -x WallpaperAerialsExtension >/dev/null 2>&1; "
+             "/usr/bin/pkill -KILL -u %u -x WallpaperAgent >/dev/null 2>&1%s",
+             (unsigned)cuid, (unsigned)cuid, (unsigned)cuid, dockCmd);
     system(cmd);
-    dlog("clamshell: refreshed Dock/WallpaperAgent (%s, uid=%u)", reason, (unsigned)cuid);
+    dlog("wallpaper: refreshed %s (%s, uid=%u)",
+         includeDock ? "Dock/WallpaperAgent" : "WallpaperAgent", reason, (unsigned)cuid);
+}
+
+static bool builtin_still_in_boot_fallback(const CGDirectDisplayID *ids, uint32_t count) {
+    if (count != 1 || !CGDisplayIsBuiltin(ids[0]) || boot_age_sec() >= 26) return false;
+    CGRect b = CGDisplayBounds(ids[0]);
+    return (b.size.width <= 1280.0 && b.size.height <= 800.0);
+}
+
+static bool dock_has_stale_wallpaper_window(uid_t uid, const CGDirectDisplayID *ids, uint32_t count, CFAbsoluteTime now) {
+    pid_t dockPid = find_proc_pid("Dock", uid);
+    if (dockPid <= 0) { g_wall_overlay_since = 0.0; return false; }
+    CFArrayRef arr = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
+    if (!arr) return false;
+    NSArray *wins = (__bridge NSArray *)arr;
+    bool stale = false;
+    bool sawFullOverlay = false;
+    for (id item in wins) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *w = (NSDictionary *)item;
+        NSNumber *pidNum = w[(id)kCGWindowOwnerPID];
+        if (!pidNum || pidNum.intValue != dockPid) continue;
+        NSString *name = w[(id)kCGWindowName];
+        if (![name isKindOfClass:[NSString class]] || ![name hasPrefix:@"Wallpaper"]) continue;
+        int layer = [w[(id)kCGWindowLayer] intValue];
+        CGRect wb = CGRectZero;
+        if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(id)kCGWindowBounds], &wb)) continue;
+        bool matchedDisplay = false;
+        for (uint32_t i = 0; i < count; i++) {
+            if (is_virtual_display(ids[i])) continue;
+            CGRect db = CGDisplayBounds(ids[i]);
+            if (fabs(wb.size.width - db.size.width) <= 4.0 &&
+                fabs(wb.size.height - db.size.height) <= 4.0) {
+                matchedDisplay = true;
+                break;
+            }
+        }
+        if (!matchedDisplay) {
+            dlog("wallpaper: detected mismatched Dock %s bounds (%.0fx%.0f, layer=%d)",
+                 name.UTF8String, wb.size.width, wb.size.height, layer);
+            stale = true;
+            break;
+        }
+        double alpha = w[(id)kCGWindowAlpha] ? [w[(id)kCGWindowAlpha] doubleValue] : 1.0;
+        if (layer >= 100 && alpha > 0.01) {
+            if (g_boot_preswitched && count == 1 && boot_age_sec() < 40) {
+                /* Dock #1 populates wallpaper before _addFavoriteApps() runs (~5-14s on early boot).
+                 * Killing Dock while it owns matching 1920x1200 bounds causes Dock #2 to show a blank
+                 * desktop until tile loading finishes; let Dock #1 drain its runloop and lower 2006. */
+                continue;
+            }
+            sawFullOverlay = true;
+            if (g_wall_overlay_since == 0.0) g_wall_overlay_since = now;
+            if ((now - g_wall_overlay_since) >= 2.0) {
+                dlog("wallpaper: detected stuck Dock %s overlay (layer=%d alpha=%.2f bounds=%.0fx%.0f for %.1fs)",
+                     name.UTF8String, layer, alpha, wb.size.width, wb.size.height, now - g_wall_overlay_since);
+                stale = true;
+                break;
+            }
+        }
+    }
+    if (!sawFullOverlay && !stale) g_wall_overlay_since = 0.0;
+    CFRelease(arr);
+    return stale;
+}
+
+static void refresh_dock_wallpapers(const char *reason) {
+    refresh_wallpapers_ex(reason, true);
+}
+
+static void save_wall_env(bool reset) {
+    if (reset) {
+        unsetenv("XEGFX_WALL_SIG");
+        unsetenv("XEGFX_WALL_DIRTY");
+        unsetenv("XEGFX_WALL_DOCK");
+        unsetenv("XEGFX_WALL_BOOT");
+        unsetenv("XEGFX_BOOT_PRESWITCHED");
+        unsetenv("XEGFX_DESKTOP_READY_SEEN");
+        return;
+    }
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%llx", (unsigned long long)g_wall_sig);
+    setenv("XEGFX_WALL_SIG", buf, 1);
+    setenv("XEGFX_WALL_DIRTY", g_wall_dirty ? "1" : "0", 1);
+    setenv("XEGFX_WALL_DOCK", g_wall_dirty_dock ? "1" : "0", 1);
+    setenv("XEGFX_WALL_BOOT", g_wall_boot_done ? "1" : "0", 1);
+    setenv("XEGFX_BOOT_PRESWITCHED", g_boot_preswitched ? "1" : "0", 1);
+    setenv("XEGFX_DESKTOP_READY_SEEN", g_desktop_ready_seen ? "1" : "0", 1);
+}
+
+static void load_wall_env(void) {
+    const char *s = getenv("XEGFX_WALL_SIG");
+    if (s && *s) g_wall_sig = strtoull(s, NULL, 16);
+    const char *d = getenv("XEGFX_WALL_DIRTY");
+    if (d && d[0] == '1') {
+        g_wall_dirty = true;
+        g_wall_dirty_since = CFAbsoluteTimeGetCurrent();
+    }
+    const char *k = getenv("XEGFX_WALL_DOCK");
+    if (k && k[0] == '0') g_wall_dirty_dock = false;
+    const char *b = getenv("XEGFX_WALL_BOOT");
+    if (b && b[0] == '1') g_wall_boot_done = true;
+    const char *p = getenv("XEGFX_BOOT_PRESWITCHED");
+    if (p && p[0] == '1') g_boot_preswitched = true;
+    const char *r = getenv("XEGFX_DESKTOP_READY_SEEN");
+    if (r && r[0] == '1') g_desktop_ready_seen = true;
+}
+
+__attribute__((noreturn))
+static void reexec_daemon(bool resetWall) {
+    if (g_rtd3_wake_conn != IO_OBJECT_NULL) {
+        IOServiceClose(g_rtd3_wake_conn);
+        g_rtd3_wake_conn = IO_OBJECT_NULL;
+    }
+    save_wall_env(resetWall);
+    execv("/Library/XeGfx/desktop/xegfx-displayd", g_orig_argv);
+    execv(g_orig_argv[0], g_orig_argv);
+    _exit(1);
+}
+
+static uint64_t compute_phys_geo_sig(const CGDirectDisplayID *ids, uint32_t count, bool *outReady) {
+    uint64_t h = 14695981039346656037ULL;
+    bool ready = true;
+    for (uint32_t i = 0; i < count; i++) {
+        CGDirectDisplayID d = ids[i];
+        if (is_virtual_display(d)) continue;
+        CGDisplayModeRef m = CGDisplayCopyDisplayMode(d);
+        if (!m) {
+            ready = false;
+            continue;
+        }
+        CGRect b = CGDisplayBounds(d);
+        uint64_t vals[8] = {
+            (uint64_t)d,
+            (uint64_t)(CGDisplayIsMain(d) ? 1 : 0),
+            (uint64_t)(int64_t)llround(b.origin.x),
+            (uint64_t)(int64_t)llround(b.origin.y),
+            (uint64_t)(int64_t)llround(b.size.width),
+            (uint64_t)(int64_t)llround(b.size.height),
+            (uint64_t)CGDisplayModeGetPixelWidth(m),
+            (uint64_t)CGDisplayModeGetPixelHeight(m),
+        };
+        CFRelease(m);
+        for (int k = 0; k < 8; k++) {
+            h ^= vals[k];
+            h *= 1099511628211ULL;
+        }
+    }
+    if (outReady) *outReady = ready;
+    return h;
 }
 
 static CGDirectDisplayID find_builtin_display_id(void) {
@@ -489,6 +676,45 @@ static int run_apply_subcommand(int argc, const char *argv[]) {
     return 0;
 }
 
+static void set_timer_interval(uint64_t ms);
+
+/* True once XeGfxAccel has completed at least one IOP frame on head 4 (safe to leave 1280x800 boot aperture). */
+static bool xegfx_iop_is_live(void) {
+    if (sys_get_int("debug.xegfx_iop", 0) != 1) return false;
+    io_iterator_t it = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOPCIDevice"), &it) != KERN_SUCCESS || !it)
+        return false;
+    bool live = false;
+    io_service_t svc = IO_OBJECT_NULL;
+    while ((svc = IOIteratorNext(it)) != IO_OBJECT_NULL) {
+        CFTypeRef prop = IORegistryEntryCreateCFProperty(svc, CFSTR("xegfx-iop-live"), kCFAllocatorDefault, 0);
+        if (prop) {
+            if (CFGetTypeID(prop) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)prop))
+                live = true;
+            CFRelease(prop);
+        }
+        IOObjectRelease(svc);
+        if (live) break;
+    }
+    IOObjectRelease(it);
+    return live;
+}
+
+static void apply_display_mode_specs(NSArray<NSString *> *specs) {
+    if (specs.count == 0) return;
+    uid_t cuid = console_gui_uid();
+    NSMutableString *cmd = [NSMutableString string];
+    if (cuid >= 500) {
+        [cmd appendFormat:@"/bin/launchctl asuser %u /Library/XeGfx/desktop/xegfx-displayd --apply", (unsigned)cuid];
+    } else {
+        [cmd appendString:@"/Library/XeGfx/desktop/xegfx-displayd --apply"];
+    }
+    for (NSString *sp in specs) {
+        [cmd appendFormat:@" %@", sp];
+    }
+    system(cmd.UTF8String);
+}
+
 static void check_display_modes(bool fromCallback) {
     CGDirectDisplayID ids[12];
     uint32_t count = 0;
@@ -496,17 +722,14 @@ static void check_display_modes(bool fromCallback) {
     if (listErr != kCGErrorSuccess || count == 0) {
         if (!fromCallback && !g_blanked_by_daemon && !g_clamshell_disabled &&
             g_ws_pid > 0 && find_windowserver_pid() == g_ws_pid) {
+            const bool earlyBoot = (boot_age_sec() < 25);
             g_cg_fail_streak++;
-            if (g_cg_fail_streak >= 4) {
+            if (g_cg_fail_streak >= (earlyBoot ? 3 : 4)) {
                 dlog("watchdog: CGGetActiveDisplayList failed (err=%d count=%u ws=%d); re-execing for fresh CGS session",
                      (int)listErr, count, (int)g_ws_pid);
-                if (g_rtd3_wake_conn != IO_OBJECT_NULL) {
-                    IOServiceClose(g_rtd3_wake_conn);
-                    g_rtd3_wake_conn = IO_OBJECT_NULL;
-                }
-                sleep(1);
-                execv("/Library/XeGfx/desktop/xegfx-displayd", g_orig_argv);
-                execv(g_orig_argv[0], g_orig_argv);
+                if (earlyBoot) usleep(100000);
+                else sleep(1);
+                reexec_daemon(false);
             }
         }
         return;
@@ -534,18 +757,78 @@ static void check_display_modes(bool fromCallback) {
         !g_blanked_by_daemon && !g_clamshell_disabled && boot_age_sec() >= 10) {
         dlog("watchdog: CGS session refresh (newPhys=%d anyNull=%d guiLogin=%d uid=%u); re-execing",
              (int)newPhys, (int)anyNullMode, (int)guiLogin, (unsigned)curGuiUid);
-        if (g_rtd3_wake_conn != IO_OBJECT_NULL) {
-            IOServiceClose(g_rtd3_wake_conn);
-            g_rtd3_wake_conn = IO_OBJECT_NULL;
-        }
-        usleep(250000);
-        execv("/Library/XeGfx/desktop/xegfx-displayd", g_orig_argv);
-        execv(g_orig_argv[0], g_orig_argv);
+        usleep(50000);
+        reexec_daemon(false);
     }
     if (physSig != 0) g_last_phys_sig = physSig;
     g_last_gui_uid = curGuiUid;
 
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (curGuiUid < 500) {
+        g_wall_sig = 0;
+        g_wall_dirty = false;
+        g_wall_dirty_dock = true;
+        g_wall_boot_done = false;
+        g_wall_heal_attempts = 0;
+    } else if (!hasVirtual && !g_blanked_by_daemon && !g_clamshell_disabled) {
+        bool geoReady = false;
+        uint64_t geoSig = compute_phys_geo_sig(ids, count, &geoReady);
+        if (geoReady && geoSig != 0) {
+            if (g_wall_sig == 0) {
+                g_wall_sig = geoSig;
+                const long ageNow = boot_age_sec();
+                if (!g_wall_boot_done && ageNow <= 45) {
+                    g_wall_boot_done = true;
+                    /* If displayd already switched builtin to 1920x1200 before Dock started, don't kill Dock on first login. */
+                    if (!g_boot_preswitched) {
+                        g_wall_dirty = true;
+                        g_wall_dirty_dock = true;
+                        g_wall_dirty_since = now;
+                        g_wall_heal_attempts = 0;
+                        if (now + 3.0 > g_burst_until) g_burst_until = now + 3.0;
+                        set_timer_interval(100);
+                    }
+                }
+            } else if (geoSig != g_wall_sig) {
+                g_wall_sig = geoSig;
+                g_wall_dirty = true;
+                g_wall_dirty_dock = true;
+                g_wall_boot_done = true;
+                g_wall_dirty_since = now;
+                g_wall_heal_attempts = 0;
+                if (now + 3.0 > g_burst_until) g_burst_until = now + 3.0;
+                set_timer_interval(100);
+                dlog("wallpaper: physical display geometry changed (sig=0x%llx, displays=%u)",
+                     (unsigned long long)geoSig, count);
+            }
+            if (g_wall_dirty) {
+                if ((boot_age_sec() <= 45 && !gui_shell_ready(curGuiUid)) ||
+                    builtin_still_in_boot_fallback(ids, count)) {
+                    g_wall_dirty_since = now;
+                } else {
+                    const bool fastInternal = (!nv_has_external_display() && boot_age_sec() <= 30);
+                    const double settleSec = fastInternal ? 0.15 : 1.2;
+                    if ((now - g_wall_dirty_since) >= settleSec) {
+                        bool withDock = g_wall_dirty_dock;
+                        g_wall_dirty = false;
+                        g_wall_dirty_dock = true;
+                        g_wall_boot_done = true;
+                        g_last_wall_heal = now;
+                        refresh_wallpapers_ex(fastInternal ? "boot-internal-settled" : "geometry-settled", withDock);
+                    }
+                }
+            } else if (gui_shell_ready(curGuiUid) && !builtin_still_in_boot_fallback(ids, count) &&
+                       g_wall_heal_attempts < 3 && (now - g_last_wall_heal) >= 1.2) {
+                if (dock_has_stale_wallpaper_window(curGuiUid, ids, count, now)) {
+                    g_wall_heal_attempts++;
+                    g_last_wall_heal = now;
+                    g_wall_overlay_since = 0.0;
+                    if (now + 3.0 > g_burst_until) g_burst_until = now + 3.0;
+                    refresh_wallpapers_ex("stale-dock-wallpaper", true);
+                }
+            }
+        }
+    }
     if (hasVirtual != g_prev_virtual_present) {
         g_prev_virtual_present = hasVirtual;
         g_last_topo_change = now;
@@ -565,6 +848,11 @@ static void check_display_modes(bool fromCallback) {
     const bool inTransitionGuard = hasVirtual || ((now - g_last_topo_change) < 6.0 && g_last_topo_change > 0.0);
 
     if (!inTransitionGuard) {
+        static CFAbsoluteTime s_last_boot_upgrade = 0.0;
+        static int s_boot_upgrade_attempts = 0;
+        NSMutableArray<NSString *> *bootSpecs = nil;
+        const bool allowBootPromote = (!fromCallback && !hasVirtual && count == 1 && boot_age_sec() < 30);
+
         /* Record user's chosen physical display modes once topology is completely settled */
         for (uint32_t i = 0; i < count; i++) {
             CGDirectDisplayID d = ids[i];
@@ -582,8 +870,23 @@ static void check_display_modes(bool fromCallback) {
                 size_t pw = CGDisplayModeGetPixelWidth(cur);
                 size_t ph = CGDisplayModeGetPixelHeight(cur);
                 double hz = CGDisplayModeGetRefreshRate(cur);
-                /* If daemon booted onto an already fallback-downgraded screen, initialize sane baseline first */
-                if (sm->width == 0 && builtin && w <= 1280 && h <= 800) {
+                /* Promote boot 1280x800 to 1920x1200 as soon as IOP is live so Dock/WallpaperAgent start at native scale. */
+                if (allowBootPromote && builtin && w <= 1280 && h <= 800) {
+                    double bhz = max_refresh_for_resolution(d, 1920, 1200, 3840, 2400);
+                    if (bhz >= 60.0) {
+                        if (s_boot_upgrade_attempts < 5 && (now - s_last_boot_upgrade) >= 0.5 && xegfx_iop_is_live()) {
+                            s_last_boot_upgrade = now;
+                            s_boot_upgrade_attempts++;
+                            bootSpecs = [NSMutableArray arrayWithObject:
+                                [NSString stringWithFormat:@"%u:1920:1200:3840:2400:%.2f", (unsigned)d, bhz]];
+                            const uid_t cuidNow = console_gui_uid();
+                            if (cuidNow < 500) g_boot_preswitched = true;
+                            dlog("boot: pre-switching builtin display 0x%x from %zux%zu -> 1920x1200 (3840x2400 px) @ %.1f Hz (uid=%u)",
+                                 (unsigned)d, w, h, bhz, (unsigned)cuidNow);
+                        }
+                        w = 1920; h = 1200; pw = 3840; ph = 2400; hz = bhz;
+                    }
+                } else if (sm->width == 0 && builtin && w <= 1280 && h <= 800) {
                     double bhz = max_refresh_for_resolution(d, 1920, 1200, 3840, 2400);
                     if (bhz >= 60.0) { w = 1920; h = 1200; pw = 3840; ph = 2400; hz = bhz; }
                 } else if (sm->width == 0 && !builtin && hz <= 61.0) {
@@ -600,6 +903,7 @@ static void check_display_modes(bool fromCallback) {
             }
             CFRelease(cur);
         }
+        apply_display_mode_specs(bootSpecs);
         (void)fromCallback;
         return;
     }
@@ -662,19 +966,7 @@ static void check_display_modes(bool fromCallback) {
         CFRelease(cur);
     }
 
-    if (specs.count > 0) {
-        uid_t cuid = console_gui_uid();
-        NSMutableString *cmd = [NSMutableString string];
-        if (cuid >= 500) {
-            [cmd appendFormat:@"/bin/launchctl asuser %u /Library/XeGfx/desktop/xegfx-displayd --apply", (unsigned)cuid];
-        } else {
-            [cmd appendString:@"/Library/XeGfx/desktop/xegfx-displayd --apply"];
-        }
-        for (NSString *sp in specs) {
-            [cmd appendFormat:@" %@", sp];
-        }
-        system(cmd.UTF8String);
-    }
+    apply_display_mode_specs(specs);
 }
 
 static void display_reconfig_cb(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *userInfo) {
@@ -775,8 +1067,9 @@ static int read_idle_limit_sec(void) {
 }
 
 static void set_timer_interval(uint64_t ms) {
-    if (!g_timer || g_timer_ms == ms) return;
+    if (g_timer && g_timer_ms == ms) return;
     g_timer_ms = ms;
+    if (!g_timer) return;
     dispatch_source_set_timer(g_timer,
                               dispatch_time(DISPATCH_TIME_NOW, (int64_t)(ms * NSEC_PER_MSEC)),
                               ms * NSEC_PER_MSEC,
@@ -818,56 +1111,70 @@ static void ensure_late_nvaccel_pipe_armed(void) {
     if (pub == 0) return;
     const int piped = sys_get_int("debug.nvaccel_heads_piped", 0);
     const int iop = sys_get_int("debug.nvaccel_iop", 0);
-    if ((pub & ~piped) == 0 && iop == 1) return;
+    const bool needPipe = ((pub & ~piped) != 0);
+    if (!needPipe && iop == 1) return;
 
-    sys_set_int("debug.nvaccelfb", 1);
-    sys_set_int("debug.nvaccelfb", 4);
-    sys_set_int("debug.nvrmfb_agdc_k5", 1);
-    sys_set_int("debug.nvrmfb_agdc", 1);
-    sys_set_int("debug.nvaccel_iop", 1);
+    if (needPipe) {
+        sys_set_int("debug.nvaccelfb", 4);
+        sys_set_int("debug.nvrmfb_agdc_k5", 1);
+        sys_set_int("debug.nvrmfb_agdc", 1);
+    }
+    if (iop != 1) {
+        sys_set_int("debug.nvaccel_iop", 1);
+    }
     dlog("hotplug: armed late NVAccel display pipe (pub=0x%x piped=0x%x agdc=%d iop=%d)",
          pub, sys_get_int("debug.nvaccel_heads_piped", 0),
          sys_get_int("debug.nvrmfb_agdc", 0), sys_get_int("debug.nvaccel_iop", 0));
 }
 
 static void check_hotplug_and_oled(void) {
+    const bool extNow = nv_has_external_display();
+    const long age = boot_age_sec();
+
     /* 0. D3cold 0W ACPI GPE (_E02 HDMI / _E03 USB-C DP -> Notify PXSX 0x81) auto-wake */
     const int hpdSeq = sys_get_int("debug.legionhybrid_hpd_seq", -1);
     if (hpdSeq >= 0) {
         if (g_last_hpd_seq < 0) {
             g_last_hpd_seq = hpdSeq;
         } else if (hpdSeq != g_last_hpd_seq) {
-            dlog("hotplug: ACPI HPD GPE event detected (seq %d -> %d, rtd3=D%d)",
-                 g_last_hpd_seq, hpdSeq, sys_get_int("debug.legionhybrid_rtd3_state", 0));
+            const int rtd3State = sys_get_int("debug.legionhybrid_rtd3_state", 0);
+            const bool likelyUnplug = (rtd3State == 0) && (extNow || g_last_ext_connected == 1);
+            dlog("hotplug: ACPI HPD GPE event detected (seq %d -> %d, rtd3=D%d, likely_unplug=%d)",
+                 g_last_hpd_seq, hpdSeq, rtd3State, (int)likelyUnplug);
             g_last_hpd_seq = hpdSeq;
             g_rtd3_fbprobed = false;
             g_rtd3_wake_started = CFAbsoluteTimeGetCurrent();
-            hold_dgpu_awake_for_hotplug(30.0, "ACPI HPD GPE 0x81");
+            if (rtd3State == 3) {
+                hold_dgpu_awake_for_hotplug(12.0, "ACPI HPD GPE 0x81 (D3cold wake)");
+            } else if (!likelyUnplug) {
+                hold_dgpu_awake_for_hotplug(10.0, "ACPI HPD GPE 0x81 (D0 plug)");
+            } else if (g_rtd3_wake_conn != IO_OBJECT_NULL) {
+                IOServiceClose(g_rtd3_wake_conn);
+                g_rtd3_wake_conn = IO_OBJECT_NULL;
+                dlog("rtd3-wake: released hotplug hold immediately on D0 unplug");
+            }
         }
     }
     if (g_rtd3_wake_conn != IO_OBJECT_NULL) {
         CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-        if (!g_rtd3_fbprobed && (now - g_rtd3_wake_started) >= 1.5 &&
+        if (!g_rtd3_fbprobed && (now - g_rtd3_wake_started) >= 2.5 &&
             sys_get_int("debug.legionhybrid_rtd3_state", 0) == 0 &&
             sys_get_int("debug.nvaccel_heads_published", 0) == 0) {
             g_rtd3_fbprobed = true;
             if (sys_set_str("debug.legionhybrid", "fbprobe")) {
-                dlog("rtd3-wake: triggered debug.legionhybrid=fbprobe after D0 resume");
+                dlog("rtd3-wake: fallback triggered debug.legionhybrid=fbprobe after D0 resume");
             }
         }
-        if (now >= g_rtd3_wake_until) {
+        if ((extNow && (now - g_rtd3_wake_started) >= 1.5) || now >= g_rtd3_wake_until) {
             IOServiceClose(g_rtd3_wake_conn);
             g_rtd3_wake_conn = IO_OBJECT_NULL;
-            dlog("rtd3-wake: released temporary dGPU hotplug hold (ext_display=%d)", (int)nv_has_external_display());
+            dlog("rtd3-wake: released temporary dGPU hotplug hold (ext_display=%d)", (int)extNow);
         }
     }
 
     if (boot_age_sec() >= 35) {
         ensure_late_nvaccel_pipe_armed();
     }
-
-    const bool extNow = nv_has_external_display();
-    const long age = boot_age_sec();
 
     /* Recover if NVRMNVDAFramebuffer wedged in IOFB0Hz=Yes without an active WindowServer shared client */
     if (!extNow && age >= 85 && sys_get_int("debug.legionhybrid_rtd3_state", 0) == 0 &&
@@ -885,9 +1192,10 @@ static void check_hotplug_and_oled(void) {
     }
 
     /* 1. External Display Live Hot-Plug / Unplug zero-copy flip management */
-    if (age >= 75) {
+    if (age >= 15) {
         if ((int)extNow != g_last_ext_connected) {
             if (g_last_ext_connected >= 0) {
+                g_burst_until = CFAbsoluteTimeGetCurrent() + 6.0;
                 dlog("hotplug: NVRM external display %s (accelfb=%d iop_ok=%lld marks=%lld)",
                      extNow ? "CONNECTED" : "DISCONNECTED",
                      sys_get_int("debug.nvaccelfb", 0),
@@ -974,6 +1282,8 @@ static void check_hotplug_and_oled(void) {
             invoke_set_display_enabled(g_clamshell_builtin_id, true);
         }
         g_clamshell_disabled = false;
+        g_wall_sig = 0;
+        g_wall_dirty = false;
         g_last_topo_change = CFAbsoluteTimeGetCurrent();
         dlog("clamshell: restored builtin display 0x%x online [lid_closed=%d ext=%d]",
              (unsigned)g_clamshell_builtin_id, (int)clamshell, (int)extNow);
@@ -1008,6 +1318,8 @@ static void check_hotplug_and_oled(void) {
             if (bid != 0 && invoke_set_display_enabled(bid, false)) {
                 g_clamshell_builtin_id = bid;
                 g_clamshell_disabled = true;
+                g_wall_sig = 0;
+                g_wall_dirty = false;
                 dlog("clamshell: disabled builtin display 0x%x -> external promoted to sole primary", (unsigned)bid);
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 400 * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
                     refresh_dock_wallpapers("clamshell-enter");
@@ -1027,8 +1339,74 @@ static void check_hotplug_and_oled(void) {
             g_blanked_by_daemon = false;
             dlog("oled: woke internal panel [clamshell=%d idle=%.1fs curBlank=%d]", (int)clamshell, idleSec, curBlank);
         }
+        const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        const bool burstPoll = (now < g_burst_until);
+        const bool earlyBoot = (age >= 0 && age < 25);
         const bool fastPoll = (sys_get_int("debug.legionhybrid_rtd3_state", 0) == 3) || (g_rtd3_wake_conn != IO_OBJECT_NULL);
-        set_timer_interval(fastPoll ? 500 : 1500);
+        set_timer_interval(burstPoll ? 100 : (earlyBoot ? 200 : (fastPoll ? 500 : 1500)));
+    }
+}
+
+static void schedule_hotplug_burst(const char *why) {
+    (void)why;
+    const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now + 6.0 > g_burst_until) g_burst_until = now + 6.0;
+    set_timer_interval(100);
+    if (g_event_kick_queued) return;
+    g_event_kick_queued = true;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            g_event_kick_queued = false;
+            check_display_modes(true);
+            check_hotplug_and_oled();
+        }
+    });
+}
+
+static void on_iokit_interest(void *refcon, io_service_t service, uint32_t messageType, void *messageArgument) {
+    (void)refcon; (void)service; (void)messageArgument;
+    if (messageType == kIOMessageServicePropertyChange) {
+        schedule_hotplug_burst("IOResources HPD notify");
+    }
+}
+
+static void drain_io_iterator(io_iterator_t it) {
+    for (io_object_t obj; (obj = IOIteratorNext(it)); IOObjectRelease(obj)) {}
+}
+
+static void on_iokit_match(void *refcon, io_iterator_t iterator) {
+    const char *why = (const char *)refcon;
+    drain_io_iterator(iterator);
+    schedule_hotplug_burst(why ? why : "IOKit match");
+}
+
+static void setup_iokit_notifications(void) {
+    g_notify_port = IONotificationPortCreate(kIOMainPortDefault);
+    if (!g_notify_port) return;
+    CFRunLoopSourceRef src = IONotificationPortGetRunLoopSource(g_notify_port);
+    if (src) CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes);
+
+    io_service_t res = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOResources"));
+    if (res) {
+        IOServiceAddInterestNotification(g_notify_port, res, kIOGeneralInterest, on_iokit_interest, NULL, &g_res_interest);
+        IOObjectRelease(res);
+    }
+
+    if (IOServiceAddMatchingNotification(g_notify_port, kIOPublishNotification,
+            IOServiceMatching("NVRMNVDAFramebuffer"), on_iokit_match, (void *)"NVRMFB publish", &g_nvfb_pub_it) == KERN_SUCCESS) {
+        drain_io_iterator(g_nvfb_pub_it);
+    }
+    if (IOServiceAddMatchingNotification(g_notify_port, kIOTerminatedNotification,
+            IOServiceMatching("NVRMNVDAFramebuffer"), on_iokit_match, (void *)"NVRMFB term", &g_nvfb_term_it) == KERN_SUCCESS) {
+        drain_io_iterator(g_nvfb_term_it);
+    }
+    if (IOServiceAddMatchingNotification(g_notify_port, kIOPublishNotification,
+            IOServiceMatching("IODisplayConnect"), on_iokit_match, (void *)"IODisplayConnect publish", &g_disp_pub_it) == KERN_SUCCESS) {
+        drain_io_iterator(g_disp_pub_it);
+    }
+    if (IOServiceAddMatchingNotification(g_notify_port, kIOTerminatedNotification,
+            IOServiceMatching("IODisplayConnect"), on_iokit_match, (void *)"IODisplayConnect term", &g_disp_term_it) == KERN_SUCCESS) {
+        drain_io_iterator(g_disp_term_it);
     }
 }
 
@@ -1082,19 +1460,23 @@ int main(int argc, const char *argv[]) {
         if (argc >= 2 && strcmp(argv[1], "--wake-dgpu") == 0) {
             hold_dgpu_awake_for_hotplug(10.0, "CLI --wake-dgpu");
             if (g_rtd3_wake_conn == IO_OBJECT_NULL) return 1;
-            for (int i = 0; i < 40; i++) {
-                usleep(250000);
+            for (int i = 0; i < 60; i++) {
                 if (sys_get_int("debug.legionhybrid_rtd3_state", 0) == 0) break;
+                usleep(50000);
             }
-            usleep(1200000);
+            usleep(200000);
             sys_set_str("debug.legionhybrid", "fbprobe");
-            sleep(3);
+            for (int i = 0; i < 40; i++) {
+                if (sys_get_int("debug.nvaccel_heads_published", 0) != 0) break;
+                usleep(50000);
+            }
             ensure_late_nvaccel_pipe_armed();
             IOServiceClose(g_rtd3_wake_conn);
             g_rtd3_wake_conn = IO_OBJECT_NULL;
             return 0;
         }
         trim_log_once();
+        load_wall_env();
         dlog("xegfx-displayd started (boot_age=%lds idle_limit=%ds)", boot_age_sec(), read_idle_limit_sec());
 
         signal(SIGTERM, SIG_IGN);
@@ -1114,6 +1496,21 @@ int main(int argc, const char *argv[]) {
         dlog("bound to WindowServer pid=%d", (int)g_ws_pid);
 
         CGDisplayRegisterReconfigurationCallback(display_reconfig_cb, NULL);
+        setup_iokit_notifications();
+        int sessionNotifyTok = 0;
+        notify_register_dispatch("com.apple.system.sessionagent.sessionstatechanged", &sessionNotifyTok, dispatch_get_main_queue(), ^(int token) {
+            (void)token;
+            if (boot_age_sec() <= 45 && !g_desktop_ready_seen) {
+                uid_t cuid = console_gui_uid();
+                if (cuid >= 500 && gui_shell_ready(cuid)) {
+                    g_desktop_ready_seen = true;
+                    dlog("boot: detected loginwindow ContinueAfterDesktopReady (uid=%u)", (unsigned)cuid);
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120 * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                        check_display_modes(true);
+                    });
+                }
+            }
+        });
         check_display_modes(false);
         check_hotplug_and_oled();
 
@@ -1128,13 +1525,8 @@ int main(int argc, const char *argv[]) {
                 if (curWs > 0 && g_ws_pid > 0 && curWs != g_ws_pid) {
                     dlog("watchdog: WindowServer restarted (pid %d -> %d); waiting 2s before re-execing for fresh CGS session",
                          (int)g_ws_pid, (int)curWs);
-                    if (g_rtd3_wake_conn != IO_OBJECT_NULL) {
-                        IOServiceClose(g_rtd3_wake_conn);
-                        g_rtd3_wake_conn = IO_OBJECT_NULL;
-                    }
                     sleep(2);
-                    execv("/Library/XeGfx/desktop/xegfx-displayd", g_orig_argv);
-                    execv(g_orig_argv[0], g_orig_argv);
+                    reexec_daemon(true);
                 }
                 check_display_modes(false);
                 check_hotplug_and_oled();

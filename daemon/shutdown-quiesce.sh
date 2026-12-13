@@ -24,6 +24,7 @@ on_shutdown() {
   # 1. Disarm zero-copy scanout on both Intel eDP and NVIDIA DP/HDMI and accelerate xeflip slot release to 100ms
   sysctl -w debug.nvaccel_iop_flip=0 debug.nvaccel_xeflip_idle_ms=100 debug.nvaccel_xeflip=0 >/dev/null 2>&1 || true
   nvram xeintelfb-starts=%00 >/dev/null 2>&1 || true
+  nvram xegfx-auto-starts=%00 >/dev/null 2>&1 || true
 
   # 2. If dGPU is sleeping in RTD3 D3cold (LDIS=1/POFF), wake it to D0 before kernel teardown touches PCIe/NVRM
   if [ "$rtd3_0" = "3" ] && [ -x /Library/XeGfx/desktop/xegfx-displayd ]; then

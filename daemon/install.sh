@@ -39,6 +39,17 @@ install -m 755 -o root -g wheel "$D/shutdown-quiesce.sh" /Library/XeGfx/desktop/
 install -m 755 -o root -g wheel "$D/legion-dgpu" /usr/local/bin/legion-dgpu
 install -m 755 -o root -g wheel "$D/xegfx-desktop-on" /usr/local/bin/xegfx-desktop-on
 
+if [ ! -f /Library/GPUBundles/nvmtl-allow.txt ]; then
+  cat > /Library/GPUBundles/nvmtl-allow.txt <<'EOF'
+# rung 3: everyone; -Name denies
+-SecurityAgent
+-loginwindow
+*
+!WindowServer
+EOF
+  chmod 644 /Library/GPUBundles/nvmtl-allow.txt
+fi
+
 if [ ! -f /Library/GPUBundles/nvmtl-dgpu.txt ]; then
   cat > /Library/GPUBundles/nvmtl-dgpu.txt <<'EOF'
 # Apps routed to dGPU when headless offload is active
