@@ -169,7 +169,16 @@ cmd_on() {
             iop=$(sysctl -n debug.nvaccel_iop 2>/dev/null || echo 0)
             iok=$(sysctl -n debug.nvaccel_iop_ok 2>/dev/null || echo 0)
             if [ "$hl" = "0" ] && [ "$iop" = "1" ] && [ "$iok" -gt 0 ]; then
-                if [ "$(sysctl -n debug.nvaccel_iop_flip 2>/dev/null || echo 0)" != "1" ]; then
+                local m wait_m
+                m=$(sysctl -n debug.nvaccel_surface_gpu_marks 2>/dev/null || echo 0)
+                for wait_m in $(seq 1 15); do
+                    [ "${m:-0}" -gt 0 ] && break
+                    sleep 0.2
+                    m=$(sysctl -n debug.nvaccel_surface_gpu_marks 2>/dev/null || echo 0)
+                done
+                if [ "${m:-0}" -le 0 ]; then
+                    echo "WARNING: nvaccel_surface_gpu_marks=0 (WindowServer not compositing on dGPU), leaving nvaccel_iop_flip=0" | tee -a "$LOG"
+                elif [ "$(sysctl -n debug.nvaccel_iop_flip 2>/dev/null || echo 0)" != "1" ]; then
                     sysctl -w debug.nvaccel_iop_flip=1 >/dev/null 2>&1 || true
                     sleep 0.5
                     ifail=$(sysctl -n debug.nvaccel_iop_fail 2>/dev/null || echo 0)
@@ -178,7 +187,7 @@ cmd_on() {
                         echo "WARNING: nvaccel_iop_flip caused fail=$ifail, reverted to 0" | tee -a "$LOG"
                     else
                         iflips=$(sysctl -n debug.nvaccel_iop_flips 2>/dev/null || echo 0)
-                        echo "External display zero-copy flip ARMED (nvaccel_iop_flip=1, iop_ok=$iok, flips=$iflips)" | tee -a "$LOG"
+                        echo "External display zero-copy flip ARMED (nvaccel_iop_flip=1, marks=$m, iop_ok=$iok, flips=$iflips)" | tee -a "$LOG"
                     fi
                 fi
                 break

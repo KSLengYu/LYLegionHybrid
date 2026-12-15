@@ -131,8 +131,10 @@ if [ "$early_ok" = "1" ]; then
   sysctl -w debug.xegfx_auto_confirm=1 > /dev/null 2>&1 || true
   nvram xegfx-auto-pending=0 2>/dev/null || true
   ws_poll=$(pgrep -x WindowServer | head -1 || true)
-  sleep 1
-  frames=$(sysctl -n debug.xegfx_iop_ok_h4 2>/dev/null || echo 0)
+  if [ "${frames:-0}" -lt 5 ]; then
+    sleep 0.3
+    frames=$(sysctl -n debug.xegfx_iop_ok_h4 2>/dev/null || echo 0)
+  fi
   ws_after=$(pgrep -x WindowServer | head -1 || true)
   latest_run="kernel-boot"
 else
@@ -214,8 +216,8 @@ if [ "${frames:-0}" -gt 0 ] && [ -n "$latest_run" ] && [ -n "$ws_after" ] && [ "
             log "flip ON: $g"
             fl0=$(sysctl -n debug.nvaccel_xeflip_flips 2>/dev/null || echo 0)
             cp0=$(sysctl -n debug.nvaccel_xeflip_copied 2>/dev/null || echo 0)
-            for _ in $(seq 1 10); do
-              sleep 0.5
+            for _ in $(seq 1 25); do
+              sleep 0.2
               ws2=$(pgrep -x WindowServer | head -1 || true)
               f1=$(sysctl -n debug.xegfx_iop_fail 2>/dev/null || echo 0)
               fl=$(sysctl -n debug.nvaccel_xeflip_flips 2>/dev/null || echo 0)
