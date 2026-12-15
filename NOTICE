@@ -9,11 +9,12 @@ Attribution & Scope Notes
 1. kext/ (com.kslengyu.LegionHybrid):
    Originally derived from watchthelight's WTLHybridGfx work
    (watchthelight-labs/WTLHybridGfx, BSD 2-Clause), extended by KSLengYu
-   to 0.3.2 with EC REJF(2) checks, RP01 LDIS pre-clear, 2.0s DLLA
+   to 0.4.0 with EC REJF(2) checks, RP01 LDIS pre-clear, 2.0s DLLA
    rollback protection, an IOACPIPlatformDevice RTD3 (nvrtd3=1) bridge,
    and runtime NVRM g_ops.rtd3Heads + NVAccel::getClientIterator() +
-   nv_xnu_pm_enter PM-gate hooks for hot-unplug back to D3cold without
-   restarting WindowServer or deadlocking IOSurface eviction.
+   nv_xnu_pm_enter PM-gate hooks (supporting NullMoth 3.4.1 and 3.0) for
+   hot-unplug back to D3cold without restarting WindowServer or deadlocking
+   IOSurface eviction.
 
 2. daemon/:
    Dual-display daemon, clamshell/0-nit OLED idle blanking, boot
@@ -29,3 +30,9 @@ Attribution & Scope Notes
    Unified diff against mickys/nvenc (MIT License, Copyright (c) 2026 mickys),
    filtering IOPCIDevice by display class-code (0x03xxxx) and waking D3cold
    via NVRM in rm_open().
+
+5. patches/nullmoth_341_hybrid_plugin.patch:
+   Unified diff against NullMoth v3.4.1 plugin/ files (NVMTLDevice.m,
+   nvmtl_vk.c, nvmtl_env_knobs.h), shipped as a patch file only. Once applied
+   to NullMoth's plugin/, the resulting plugin source and binary remain
+   governed by NullMoth Systems' PolyForm Noncommercial 1.0.0 license.

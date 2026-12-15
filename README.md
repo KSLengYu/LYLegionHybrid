@@ -8,14 +8,14 @@ Experimental build under ongoing optimization; some hotplug, wake, and dual-GPU 
 
 ## Repository layout
 
-- `kext/` (`com.kslengyu.LegionHybrid`, **0.3.2**): EC `REJF(2)` / `RP01` `LDIS` guards, `PON_`/`L23D` power-on with 2.0 s `DLLA` rollback, PCI rescan, and `RTD3` runtime hooks (`NVRM g_ops.rtd3Heads` + `NVAccel::getClientIterator()` dummy-client filter + `nv_xnu_pm_enter` PM-gate wakeup) for `nvrtd3=1`.
+- `kext/` (`com.kslengyu.LegionHybrid`, **0.4.0**): EC `REJF(2)` / `RP01` `LDIS` guards, `PON_`/`L23D` power-on with 2.0 s `DLLA` rollback, PCI rescan, and dual-version `RTD3` runtime hooks (`NVRM` + `NVRMFB` layout tables supporting NullMoth **3.4.1** and **3.0**, `NVAccel::getClientIterator()` dummy-client filter, and `nv_xnu_pm_enter` PM-gate wakeup) for `nvrtd3=1`.
 - `daemon/` (`com.kslengyu.legionhybrid.*`): **xegfx-displayd.m**, **legion-dgpu**, **xegfx-desktop-on**, **autostart-boot.sh**, **shutdown-quiesce.sh**, LaunchDaemon plists, and **install.sh** / **uninstall.sh**.
-- `patches/`: **hybrid_plugin_wip.patch** (`WTLIntelGfx` `plugin/` dual-display/RTD3 patch) and **nvencvt_pci_class_rtd3.patch** (`mickys/nvenc` PCI `class-code` filter + `D3cold` wake in `rm_open()`).
+- `patches/`: **nullmoth_341_hybrid_plugin.patch** (Hybrid dual-GPU/RTD3/hotplug/`NVMTL_GPU` patch against NullMoth **v3.4.1** `plugin/`), **hybrid_plugin_wip.patch** (`WTLIntelGfx` `plugin/` patch), and **nvencvt_pci_class_rtd3.patch** (`mickys/nvenc` PCI `class-code` filter + `D3cold` wake in `rm_open()`).
 
 ## Requirements
 
 - [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx) (`v0.5` pure iGPU base for `XeGfxIntelFB`, `XeGfxAccel`, and `XeMTLDriver`).
-- NullMoth `NVRM 3.0` (`_nvDPLibSetAdaptiveSync` 1-byte `0x403a84: 0x41 -> 0xc3` patch), `NVAccel 3.0`, `NVRMFB 3.0` (`headOff`/`wake` VBlank unregister trampoline), `NVRMAGDC 0.1`, and `NVMTLDriver`.
+- NullMoth **3.4.1** (recommended, with `_nvDPLibSetAdaptiveSync+4` `0x405be4: 0x41 -> 0xc3` patch and `NVMTLDriver` built with **patches/nullmoth_341_hybrid_plugin.patch**) or NullMoth `3.0` (`_nvDPLibSetAdaptiveSync` `0x403a84: 0x41 -> 0xc3`, `NVRMFB` VBlank trampoline).
 - OpenCore ACPI patches converting module-level `Store` statements (`_SB.PGPI.SBRG`, `PC00.RP01.{RSTG,PWRG,WAKG}`) to `Method`s.
 
 ## Build and install
@@ -52,6 +52,6 @@ sudo bash daemon/install.sh
 
 - `watchthelight` ([watchthelight-labs/WTLHybridGfx](https://github.com/watchthelight-labs/WTLHybridGfx)): original `LegionHybrid` ACPI/PCI base (`BSD-2-Clause`).
 - `mickys` (`mickys/nvenc`): upstream encoder/decoder patched by **patches/nvencvt_pci_class_rtd3.patch** (`MIT`).
-- `KSLengYu`: **LegionHybrid 0.3.2** guards/RTD3 hooks, **xegfx-displayd**, boot/shutdown daemons, and **legion-dgpu**.
+- `KSLengYu`: **LegionHybrid 0.4.0** guards/RTD3 hooks, **xegfx-displayd**, boot/shutdown daemons, and **legion-dgpu**.
 
-Repository files follow `BSD-2-Clause` ([LICENSE](LICENSE) and [NOTICE](NOTICE)). Applying **patches/hybrid_plugin_wip.patch** to `WTLIntelGfx/plugin/` produces plugin code governed by `PolyForm-Noncommercial-1.0.0`.
+Repository files follow `BSD-2-Clause` ([LICENSE](LICENSE) and [NOTICE](NOTICE)). Applying **patches/nullmoth_341_hybrid_plugin.patch** or **patches/hybrid_plugin_wip.patch** to `plugin/` produces plugin code governed by `PolyForm-Noncommercial-1.0.0`.

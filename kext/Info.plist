@@ -5,8 +5,8 @@
   <key>CFBundleName</key><string>LegionHybrid</string>
   <key>CFBundleExecutable</key><string>LegionHybrid</string>
   <key>CFBundlePackageType</key><string>KEXT</string>
-  <key>CFBundleVersion</key><string>0.3.2</string>
-  <key>CFBundleShortVersionString</key><string>0.3.2</string>
+  <key>CFBundleVersion</key><string>0.4.0</string>
+  <key>CFBundleShortVersionString</key><string>0.4.0</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>IOKitPersonalities</key><dict>
     <key>LegionHybrid</key><dict>

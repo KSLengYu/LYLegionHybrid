@@ -948,7 +948,7 @@ static void check_hotplug_and_oled(void) {
     }
     if (g_rtd3_wake_conn != IO_OBJECT_NULL) {
         CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-        if (!g_rtd3_fbprobed && (now - g_rtd3_wake_started) >= 2.5 &&
+        if (!g_rtd3_fbprobed && (now - g_rtd3_wake_started) >= 1.2 &&
             sys_get_int("debug.legionhybrid_rtd3_state", 0) == 0 &&
             sys_get_int("debug.nvaccel_heads_published", 0) == 0) {
             g_rtd3_fbprobed = true;

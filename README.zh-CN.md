@@ -8,14 +8,14 @@
 
 ## 仓库结构
 
-- `kext/`（`com.kslengyu.LegionHybrid`，**0.3.2**）：`EC REJF(2)` / `RP01` `LDIS` 预检、`PON_`/`L23D` 上电及 2.0 秒 `DLLA` 回滚、PCI 重枚举，以及 `NVRM g_ops.rtd3Heads` + `NVAccel::getClientIterator()` 哑客户端过滤 + `nv_xnu_pm_enter` 门控唤醒，用于 `nvrtd3=1`。
+- `kext/`（`com.kslengyu.LegionHybrid`，**0.4.0**）：`EC REJF(2)` / `RP01` `LDIS` 预检、`PON_`/`L23D` 上电及 2.0 秒 `DLLA` 回滚、PCI 重枚举，以及支持 NullMoth **3.4.1** 与 **3.0** 双布局的 `RTD3` 运行时挂钩（`NVRM` / `NVRMFB` 布局表、`NVAccel::getClientIterator()` 哑客户端过滤与 `nv_xnu_pm_enter` 门控唤醒），用于 `nvrtd3=1`。
 - `daemon/`（`com.kslengyu.legionhybrid.*`）：**xegfx-displayd.m**、**legion-dgpu**、**xegfx-desktop-on**、**autostart-boot.sh**、**shutdown-quiesce.sh**、LaunchDaemon plist，以及 **install.sh** / **uninstall.sh**。
-- `patches/`：**hybrid_plugin_wip.patch**（`WTLIntelGfx` `plugin/` 双显与 RTD3 协同补丁）与 **nvencvt_pci_class_rtd3.patch**（`mickys/nvenc` 的 PCI `class-code` 过滤与 `rm_open()` 唤醒补丁）。
+- `patches/`：**nullmoth_341_hybrid_plugin.patch**（面向 NullMoth **v3.4.1** `plugin/` 的双显/RTD3/热插拔/`NVMTL_GPU` 分流补丁）、**hybrid_plugin_wip.patch**（`WTLIntelGfx` `plugin/` 补丁）与 **nvencvt_pci_class_rtd3.patch**（`mickys/nvenc` 的 PCI `class-code` 过滤与 `rm_open()` 唤醒补丁）。
 
 ## 前置依赖
 
 - [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx)（`v0.5` 纯核显版本，提供 `XeGfxIntelFB`、`XeGfxAccel` 与 `XeMTLDriver`）。
-- NullMoth `NVRM 3.0`（带 `_nvDPLibSetAdaptiveSync` `0x403a84: 0x41 -> 0xc3` 补丁）、`NVAccel 3.0`、`NVRMFB 3.0`（`headOff`/`wake` VBlank 跳板）、`NVRMAGDC 0.1` 与 `NVMTLDriver`。
+- NullMoth **3.4.1**（推荐，需对 `NVRM` 打 `_nvDPLibSetAdaptiveSync+4` `0x405be4: 0x41 -> 0xc3` 补丁，并用 **patches/nullmoth_341_hybrid_plugin.patch** 编译 `NVMTLDriver`）或 NullMoth `3.0`（`0x403a84: 0x41 -> 0xc3`、`NVRMFB` VBlank 跳板）。
 - OpenCore ACPI 补丁：将 `_SB.PGPI.SBRG` 与 `PC00.RP01.{RSTG,PWRG,WAKG}` 的模块顶层 `Store` 转换为 `Method`。
 
 ## 构建与安装
@@ -52,6 +52,6 @@ sudo bash daemon/install.sh
 
 - `watchthelight`（[watchthelight-labs/WTLHybridGfx](https://github.com/watchthelight-labs/WTLHybridGfx)）：原 `LegionHybrid` ACPI/PCI 基础实现（`BSD-2-Clause`）。
 - `mickys`（`mickys/nvenc`）：**patches/nvencvt_pci_class_rtd3.patch** 所修编码/解码器上游仓库（`MIT`）。
-- `KSLengYu`：**LegionHybrid 0.3.2** 安全护栏与 RTD3 Hook、**xegfx-displayd**、开关机守护及 **legion-dgpu**。
+- `KSLengYu`：**LegionHybrid 0.4.0** 安全护栏与 RTD3 Hook、**xegfx-displayd**、开关机守护及 **legion-dgpu**。
 
-本仓库代码按 `BSD-2-Clause` 授权（见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)）。将 **patches/hybrid_plugin_wip.patch** 合入 `WTLIntelGfx/plugin/` 后的插件源码与产物仍受 `PolyForm-Noncommercial-1.0.0` 约束。
+本仓库代码按 `BSD-2-Clause` 授权（见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)）。将 **patches/nullmoth_341_hybrid_plugin.patch** 或 **patches/hybrid_plugin_wip.patch** 合入 `plugin/` 后的插件源码与产物仍受 `PolyForm-Noncommercial-1.0.0` 约束。

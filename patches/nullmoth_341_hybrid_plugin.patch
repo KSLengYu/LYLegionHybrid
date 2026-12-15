@@ -1,0 +1,432 @@
+diff --git a/plugin/NVMTLDevice.m b/plugin/NVMTLDevice.m
+index ba1096a..5e7b04f 100644
+--- a/plugin/NVMTLDevice.m
++++ b/plugin/NVMTLDevice.m
+@@ -95,6 +95,7 @@ static inline int nvmtl_rel_devpath(const char *p) {
+ static uint32_t nvmtl_gl_uniform_index(id function);
+ static void nvmtl_gl_uniform_inherit(id function, id source);
+ void nvmtl_gl_caps_enable(void);
++uint16_t nvmtl_vk_probe_accelerator(mach_port_t accelerator);
+ uint16_t nvmtl_vk_set_accelerator(mach_port_t accelerator);
+ uint16_t nvmtl_vk_vendor(void);
+ const char *nvmtl_vk_device_name(void);
+@@ -581,6 +582,179 @@ static void nvmtl_nvdec_hevc_register(void)
+ // themselves (IOKit; nothing from the Vulkan device), as NVIDIA's own decoder is a per-process capability needing no
+ // render device. So in that one process register them at load, telling Blackwell apart by the GPU's PCI device id
+ // instead of the Vulkan device name.
++#include <mach-o/loader.h>
++#include <limits.h>
++static bool nvmtl_app_wants_dgpu(const char *me)
++{
++    if (!me || !*me) return false;
++    FILE *f = fopen("/Library/GPUBundles/nvmtl-dgpu.txt", "r");
++    if (!f) return false;
++    char line[256];
++    bool match = false;
++    while (fgets(line, sizeof line, f)) {
++        char *nl = strpbrk(line, "\r\n"); if (nl) *nl = 0;
++        char *s = line;
++        while (*s == ' ' || *s == '\t') s++;
++        if (!*s || *s == '#') continue;
++        size_t len = strlen(s);
++        while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) s[--len] = 0;
++        if (!strcmp(s, "*") || !strcmp(s, me)) { match = true; break; }
++    }
++    fclose(f);
++    return match;
++}
++static bool nvmtl_main_binary_links_opengl(void)
++{
++    const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(0);
++    if (!mh || mh->magic != MH_MAGIC_64) return false;
++    const struct load_command *lc = (const struct load_command *)(mh + 1);
++    for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const struct load_command *)((const char *)lc + lc->cmdsize)) {
++        if (lc->cmd == LC_LOAD_DYLIB || lc->cmd == LC_LOAD_WEAK_DYLIB ||
++            lc->cmd == LC_REEXPORT_DYLIB || lc->cmd == LC_LAZY_LOAD_DYLIB) {
++            const struct dylib_command *dc = (const struct dylib_command *)lc;
++            if (dc->dylib.name.offset < dc->cmdsize) {
++                const char *name = (const char *)dc + dc->dylib.name.offset;
++                if (strstr(name, "OpenGL.framework") || strstr(name, "GLEngine") || strstr(name, "GLUT.framework"))
++                    return true;
++            }
++        }
++    }
++    return false;
++}
++static bool nvmtl_is_system_apple_binary(const char *me)
++{
++    if (me && !strcmp(me, "legacyScreenSaver")) return false;
++    char exe[1024];
++    uint32_t sz = sizeof exe;
++    if (_NSGetExecutablePath(exe, &sz) != 0) return false;
++    char real[PATH_MAX];
++    const char *p = realpath(exe, real) ? real : exe;
++    return !strncmp(p, "/System/", 8) || !strncmp(p, "/usr/libexec/", 13) || !strncmp(p, "/usr/sbin/", 10);
++}
++static bool nvmtl_fb_query_displays(const char *fbClass, bool *out_any_fb, bool *out_any_conn, bool *out_any_active)
++{
++    if (out_any_fb) *out_any_fb = false;
++    if (out_any_conn) *out_any_conn = false;
++    if (out_any_active) *out_any_active = false;
++    io_iterator_t fbit = IO_OBJECT_NULL;
++    if (IOServiceGetMatchingServices(NVMTL_IO_MAIN_PORT, IOServiceMatching(fbClass), &fbit) != KERN_SUCCESS)
++        return false;
++    bool any_fb = false, any_conn = false, any_active = false;
++    for (io_service_t fb; (fb = IOIteratorNext(fbit)); IOObjectRelease(fb)) {
++        any_fb = true;
++        io_iterator_t cit = IO_OBJECT_NULL;
++        if (IORegistryEntryGetChildIterator(fb, kIOServicePlane, &cit) == KERN_SUCCESS) {
++            for (io_object_t conn; (conn = IOIteratorNext(cit)); IOObjectRelease(conn)) {
++                if (!IOObjectConformsTo(conn, "IODisplayConnect")) continue;
++                any_conn = true;
++                io_iterator_t dit = IO_OBJECT_NULL;
++                if (IORegistryEntryGetChildIterator((io_registry_entry_t)conn, kIOServicePlane, &dit) == KERN_SUCCESS) {
++                    for (io_object_t disp; (disp = IOIteratorNext(dit)); IOObjectRelease(disp)) {
++                        if (IOObjectConformsTo(disp, "IODisplay")) any_active = true;
++                    }
++                    IOObjectRelease(dit);
++                }
++            }
++            IOObjectRelease(cit);
++        }
++    }
++    IOObjectRelease(fbit);
++    if (out_any_fb) *out_any_fb = any_fb;
++    if (out_any_conn) *out_any_conn = any_conn;
++    if (out_any_active) *out_any_active = any_active;
++    return any_active;
++}
++static bool nvmtl_nv_has_display(void)
++{
++    bool any_fb = false, any_conn = false, any_active = false;
++    nvmtl_fb_query_displays("NVRMNVDAFramebuffer", &any_fb, &any_conn, &any_active);
++    if (any_active) return true;
++    const char *me = getprogname();
++    if (any_conn) return (me && !strcmp(me, "WindowServer"));
++    if (any_fb) return false;
++    io_iterator_t it = IO_OBJECT_NULL;
++    if (IOServiceGetMatchingServices(NVMTL_IO_MAIN_PORT, IOServiceMatching("NVRMDisplay"), &it) == KERN_SUCCESS) {
++        bool online = false;
++        for (io_service_t nub; (nub = IOIteratorNext(it)); IOObjectRelease(nub)) {
++            CFTypeRef cd = IORegistryEntryCreateCFProperty(nub, CFSTR("connected-displays"), kCFAllocatorDefault, 0);
++            if (cd) {
++                int mask = 0;
++                if (CFGetTypeID(cd) == CFNumberGetTypeID())
++                    CFNumberGetValue((CFNumberRef)cd, kCFNumberIntType, &mask);
++                CFRelease(cd);
++                if (mask != 0) { online = true; IOObjectRelease(nub); break; }
++            }
++        }
++        IOObjectRelease(it);
++        if (online) return true;
++    }
++    return false;
++}
++static bool nvmtl_has_nvaccel(void)
++{
++    io_service_t nva = IOServiceGetMatchingService(NVMTL_IO_MAIN_PORT, IOServiceMatching("NVAccel"));
++    if (nva) { IOObjectRelease(nva); return true; }
++    return false;
++}
++static bool nvmtl_hybrid_state(bool *out_nv_headless)
++{
++    io_service_t nmx = IOServiceGetMatchingService(NVMTL_IO_MAIN_PORT, IOServiceMatching("NMXAccel"));
++    io_service_t xfb = nmx ? IOServiceGetMatchingService(NVMTL_IO_MAIN_PORT, IOServiceMatching("XeGfxIntelFramebuffer")) : IO_OBJECT_NULL;
++    io_service_t nva = xfb ? IOServiceGetMatchingService(NVMTL_IO_MAIN_PORT, IOServiceMatching("NVAccel")) : IO_OBJECT_NULL;
++    const bool dual = (nmx != IO_OBJECT_NULL && xfb != IO_OBJECT_NULL && nva != IO_OBJECT_NULL);
++    if (nva) IOObjectRelease(nva);
++    if (xfb) IOObjectRelease(xfb);
++    if (nmx) IOObjectRelease(nmx);
++    if (dual && out_nv_headless) *out_nv_headless = !nvmtl_nv_has_display();
++    return dual;
++}
++static bool nvmtl_gpu_env_allows(uint16_t vendor)
++{
++    const char *g = getenv("NVMTL_GPU");
++    if (g && *g) {
++        if (!strcasecmp(g, "nvidia") || !strcasecmp(g, "nv") || !strcasecmp(g, "10de") || !strcasecmp(g, "dgpu"))
++            return vendor == 0x10de;
++        if (!strcasecmp(g, "intel") || !strcasecmp(g, "xe") || !strcasecmp(g, "8086") || !strcasecmp(g, "igpu"))
++            return vendor == 0x8086;
++        if (!strcasecmp(g, "all") || !strcasecmp(g, "both"))
++            return true;
++        return true;
++    }
++    const char *me = getprogname();
++    if (!me || !strcmp(me, "WindowServer")) return true;
++    bool nv_headless = false;
++    if (!nvmtl_hybrid_state(&nv_headless)) return true;
++    const bool wants_dgpu = nvmtl_app_wants_dgpu(me);
++    const bool uses_gl = nvmtl_main_binary_links_opengl();
++    if (nvmtl_is_system_apple_binary(me) && !uses_gl) {
++        if (wants_dgpu && nv_headless && !strcmp(me, "avconferenced") &&
++            access("/Library/XeGfx/desktop/rtd3-on", F_OK) == 0 &&
++            access("/tmp/xegfx-sidecar-on", F_OK) != 0) {
++            return vendor == 0x8086;
++        }
++        return wants_dgpu ? (vendor == 0x10de) : (vendor == 0x8086);
++    }
++    if (!nv_headless)
++        return true;
++    if (wants_dgpu)
++        return (vendor == 0x10de) || (uses_gl && vendor == 0x8086);
++    return vendor == 0x8086;
++}
++static bool nvmtl_prefer_dgpu_video(const char *me)
++{
++    const char *force_xe = getenv("SIDECARFIX_FORCE_XE");
++    if (force_xe && !strcmp(force_xe, "1")) return false;
++    const char *g = getenv("NVMTL_GPU");
++    if (g && *g) {
++        if (!strcasecmp(g, "intel") || !strcasecmp(g, "xe") || !strcasecmp(g, "8086") || !strcasecmp(g, "igpu"))
++            return false;
++        if (!strcasecmp(g, "nvidia") || !strcasecmp(g, "nv") || !strcasecmp(g, "10de") || !strcasecmp(g, "dgpu"))
++            return true;
++    }
++    if (!nvmtl_has_nvaccel()) return false;
++    return nvmtl_app_wants_dgpu(me);
++}
++
+ static void nvmtl_nvdec_hevc_register(void);
+ __attribute__((constructor)) static void nvmtl_nvdec_in_decode_service(void)
+ {
+@@ -588,6 +762,10 @@ static void nvmtl_nvdec_hevc_register(void)
+     if (!nvmtl_is_decode_service(me)) return;
+     nvmtl_conf_settle();   // nvrm610.conf's NVMTL_NO_NVDEC and NVMTL_NVENCVT apply here as in every other process
+     if (getenv("NVMTL_NO_NVDEC")) return;
++    if (nvmtl_hybrid_state(NULL) && !nvmtl_prefer_dgpu_video(me) && !getenv("NVMTL_PREFER_NVDEC")) {
++        nvlog("nvdec: Hybrid iGPU mode active in %s; skipping NVIDIA decode probe (keeping dGPU in RTD3)", me);
++        return;
++    }
+     // Off the loader's thread: the registration dlopens the decoder library. Not a utility queue: a client that opens its
+     // first decode session while the machine is busy would find no hardware decoder and keep Apple's software one.
+     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+@@ -782,9 +960,19 @@ static bool nvmtl_process_is_allowed(void)
+     // on the GPU that owns the display, as on Apple's two-GPU Macs. The list below cannot express this: "*" matches
+     // WindowServer before its "!WindowServer" line is reached.
+     { int hv = 0; size_t hn = sizeof hv;
+-      if (!strcmp(me, "WindowServer") && (nvmtl_vk_vendor() != 0x10de ||
+-                                          (sysctlbyname("debug.nvaccel_headless", &hv, &hn, NULL, 0) == 0 && hv))) {
+-          nvlog("  headless GPU: no device for WindowServer (it composites on the GPU that owns the display)"); return false; } }
++      if (!strcmp(me, "WindowServer")) {
++          if (access("/Library/GPUBundles/nvmtl-ws-off", F_OK) == 0) {
++              nvlog("  NVMTLDriver disabled for WindowServer by /Library/GPUBundles/nvmtl-ws-off"); return false;
++          }
++          if (nvmtl_hybrid_state(NULL)) {
++              if (!nvmtl_nv_has_display()) {
++                  nvlog("  headless/unplugged NVIDIA GPU: no live external display for WindowServer"); return false;
++              }
++          } else if (nvmtl_vk_vendor() != 0x10de ||
++                     (sysctlbyname("debug.nvaccel_headless", &hv, &hn, NULL, 0) == 0 && hv)) {
++              nvlog("  headless GPU: no device for WindowServer (it composites on the GPU that owns the display)"); return false;
++          }
++      } }
+     if (getenv("NVMTL_ENABLE")) return true;
+     if (!strcmp(me, "mtlprobe") || !strcmp(me, "nvmtltest") || !strcmp(me, "nvmtlrender")) return true;
+     FILE *f = fopen("/Library/GPUBundles/nvmtl-allow.txt", "r");
+@@ -811,6 +999,7 @@ static bool nvmtl_process_is_allowed(void)
+     // refusal and could not tell an empty or replaced list from a deny rule
+     else nvlog("  no rule in nvmtl-allow.txt matches %s: no device (the list was read; it needs a '*' or '%s' line)", me, me);
+     if (ok && !nvmtl_gpu_policy_allows(me)) return false;
++    if (ok && !nvmtl_gpu_env_allows(0x10de)) return false;
+     return ok;
+ }
+ 
+@@ -846,6 +1035,90 @@ static uint64_t nvmtl_rt_gate_working_set(uint64_t ws)
+     if (!said++) nvlog("working set: answered %lld MB instead of %llu MB while ray tracing is available (NVMTL_WS_RT_GATE_MB)", floor_mb, (unsigned long long)(ws >> 20));
+     return (uint64_t)floor_mb << 20;
+ }
++static id (*g_nvmtl_orig_weakDevice)(id, SEL) = NULL;
++static id g_nvmtl_ws_hotplug_dev = nil;
++static int g_nvmtl_ws_hotplug_busy = 0;
++
++static id nvmtl_ws_weakDevice(id self, SEL _cmd)
++{
++    id dev = g_nvmtl_orig_weakDevice(self, _cmd);
++    if (dev) return dev;
++    if (g_nvmtl_ws_hotplug_busy) return nil;
++    if (!nvmtl_gpu_env_allows(0x10de) || !nvmtl_process_is_allowed()) return nil;
++    Class instCls = object_getClass(self);
++    Ivar clsIv = instCls ? class_getInstanceVariable(instCls, "_deviceClass") : NULL;
++    if (!clsIv) return nil;
++    const uint8_t *raw = (const uint8_t *)(__bridge const void *)self;
++    Class srvCls = Nil;
++    memcpy(&srvCls, raw + ivar_getOffset(clsIv), sizeof(Class));
++    Class targetCls = [NVMTLDevice class];
++    if (srvCls != targetCls) return nil;
++    uint32_t port = ((uint32_t (*)(id, SEL))objc_msgSend)(self, sel_registerName("acceleratorPort"));
++    if (!port) return nil;
++    g_nvmtl_ws_hotplug_busy = 1;
++    nvlog("WindowServer hotplug: lazily instantiating NVMTLDevice on acceleratorPort=%u", port);
++    id created = ((id (*)(id, SEL, uint32_t))objc_msgSend)([targetCls alloc], sel_registerName("initWithAcceleratorPort:"), port);
++    if (created) {
++        g_nvmtl_ws_hotplug_dev = created;
++        Ivar weakIv = class_getInstanceVariable(instCls, "_weakDevice");
++        if (weakIv) {
++            id __weak *weakSlot = (id __weak *)(void *)((uint8_t *)(__bridge void *)self + ivar_getOffset(weakIv));
++            *weakSlot = created;
++        }
++        SEL setSvc = sel_registerName("_setAcceleratorService:");
++        if ([created respondsToSelector:setSvc])
++            ((void (*)(id, SEL, id))objc_msgSend)(created, setSvc, self);
++        typedef void (*mtl_add_device_fn)(id);
++        mtl_add_device_fn addDevice = (mtl_add_device_fn)dlsym(RTLD_DEFAULT, "MTLAddDevice");
++        if (addDevice) {
++            addDevice(created);
++            nvlog("WindowServer hotplug: registered NVMTLDevice via MTLAddDevice");
++        } else {
++            nvlog("WindowServer hotplug: MTLAddDevice symbol MISSING");
++        }
++    }
++    g_nvmtl_ws_hotplug_busy = 0;
++    return created;
++}
++
++static void nvmtl_install_ws_hotplug_hook(void)
++{
++    const char *me = getprogname();
++    if (!me || strcmp(me, "WindowServer") != 0) return;
++    Class srvCls = objc_getClass("MTLIOAccelService");
++    if (!srvCls || g_nvmtl_orig_weakDevice) return;
++    Method m = class_getInstanceMethod(srvCls, sel_registerName("weakDevice"));
++    if (!m) return;
++    g_nvmtl_orig_weakDevice = (id (*)(id, SEL))method_getImplementation(m);
++    method_setImplementation(m, (IMP)nvmtl_ws_weakDevice);
++    nvlog("WindowServer hotplug: installed MTLIOAccelService lazy NVMTLDevice hook");
++}
++
++static io_connect_t nvmtl_hold_dgpu_awake_for_init(void)
++{
++    int st = 0; size_t sz = sizeof(st);
++    if (sysctlbyname("debug.legionhybrid_rtd3_state", &st, &sz, NULL, 0) != 0 || st == 0)
++        return IO_OBJECT_NULL;
++    io_service_t nvr = IOServiceGetMatchingService(NVMTL_IO_MAIN_PORT, IOServiceMatching("NVRM"));
++    if (!nvr) return IO_OBJECT_NULL;
++    io_connect_t conn = IO_OBJECT_NULL;
++    if (IOServiceOpen(nvr, mach_task_self(), 0, &conn) == KERN_SUCCESS && conn != IO_OBJECT_NULL) {
++        nvlog("  RTD3: waking RTX 5070 from 0W D3cold before NVK init in %s...", getprogname());
++        for (int i = 0; i < 60; i++) {
++            usleep(50000);
++            sz = sizeof(st);
++            if (sysctlbyname("debug.legionhybrid_rtd3_state", &st, &sz, NULL, 0) == 0 && st == 0) {
++                usleep(180000); /* allow NVRM::gpuResume() after _ON completes */
++                break;
++            }
++        }
++    } else {
++        conn = IO_OBJECT_NULL;
++    }
++    IOObjectRelease(nvr);
++    return conn;
++}
++
+ @implementation NVMTLDevice
+ @dynamic depth24Stencil8PixelFormatSupported, headless, location, locationNumber, lowPower, maxArgumentBufferSamplerCount, maxTransferRate, peerCount, peerGroupID, peerIndex, registryID, removable, sparseTileSizeInBytes, supportsPlacementSparse;
+ + (void)load {
+@@ -853,6 +1126,14 @@ + (void)load {
+     if (localtime_r(&now, &tm)) strftime(ts, sizeof ts, "%Y-%m-%dT%H:%M:%S%z", &tm);
+     nvlog("NVMTLDevice +load in pid %d (static class, image-owned) image %s at %s", getpid(),
+           nvmtl_image_ident((const void *)nvmtl_image_ident, me, sizeof me), ts);
++    nvmtl_install_ws_hotplug_hook();
++}
+++ (instancetype)allocWithZone:(struct _NSZone *)zone {
++    if (nvmtl_has_nvaccel() && (!nvmtl_gpu_env_allows(0x10de) || !nvmtl_process_is_allowed())) {
++        nvlog("+[NVMTLDevice allocWithZone:] rejected vendor 10de in %s before allocation", getprogname());
++        return nil;
++    }
++    return [super allocWithZone:zone];
+ }
+ /* nvmultigpu=1 (boot argument, or NVMTL_MULTIGPU=1 in the conf): more than one NVIDIA card is accelerated. Off, every function
+    below answers "yes, use this accelerator" and the plugin behaves as it always did. */
+@@ -1001,6 +1282,17 @@ - (instancetype)initWithAcceleratorPort:(mach_port_t)port {
+ #endif
+     }
+     if (!nvmtl_card_wanted(port)) return nvmtl_refuse_before_init(self);   // nvmultigpu=1 only: this process drives another card
++    {
++        uint16_t probed = nvmtl_vk_probe_accelerator(port);
++        if (probed == 0x8086) {
++            nvlog("  NVMTLDriver skips Intel vendor 8086 (served by XeMTLDriver)");
++            return nvmtl_refuse_before_init(self);
++        }
++        if (probed && !nvmtl_gpu_env_allows(probed)) {
++            nvlog("  NVMTL_GPU=%s skipped vendor %04x", getenv("NVMTL_GPU") ?: "hybrid", probed);
++            return nvmtl_refuse_before_init(self);
++        }
++    }
+     self = [super initWithAcceleratorPort:port];
+     if (!self) { nvlog("  super initWithAcceleratorPort: returned nil"); return nil; }
+     {   /* one GPU per process: the plugin runs a single Vulkan device, so a second Metal device on another vendor's
+@@ -1014,7 +1306,11 @@ - (instancetype)initWithAcceleratorPort:(mach_port_t)port {
+     gNVMTLMainDevice = self;
+     nvmtl_install_hw_resource_pools(self);
+     [self nvmtlProbeGPUPass];
+-    if (nvmtl_vk_init()) {
++    io_connect_t rtd3WakeConn = (nvmtl_vk_vendor() == 0x10de) ? nvmtl_hold_dgpu_awake_for_init() : IO_OBJECT_NULL;
++    int vkErr = nvmtl_vk_init();
++    if (rtd3WakeConn != IO_OBJECT_NULL) IOServiceClose(rtd3WakeConn);
++    if (vkErr) {
++        if (gNVMTLMainDevice == self) gNVMTLMainDevice = nil;
+         nvlog("  NVK did not come up in this process - refusing to be the Metal device for %s", getprogname());
+         return nil;
+     }
+diff --git a/plugin/nvmtl_env_knobs.h b/plugin/nvmtl_env_knobs.h
+index 2f2e6f3..8956913 100644
+--- a/plugin/nvmtl_env_knobs.h
++++ b/plugin/nvmtl_env_knobs.h
+@@ -45,7 +45,10 @@ static inline int nvmtl_env_knob_always_kept(const char *kv)
+     if (nvmtl_env_privileged()) return 0;
+     return !strncmp(kv, "NVMTL_UNIFORM_CBUF=", 19)          /* the GL uniform path's per-process override */
+         || !strncmp(kv, "NVMTL_UNIFORM_CBUF_STATS=", 25)    /* and its diagnostics */
+-        || !strncmp(kv, "NVMTL_PRESENT_INLINE=", 21);       /* the switch that restores inline presents */
++        || !strncmp(kv, "NVMTL_PRESENT_INLINE=", 21)        /* the switch that restores inline presents */
++        || !strncmp(kv, "NVMTL_GPU=", 10)                   /* Hybrid per-process GPU routing override */
++        || !strncmp(kv, "NVMTL_PREFER_NVDEC=", 19)          /* Hybrid per-process decoder override */
++        || !strncmp(kv, "NVMTL_PREFER_NVENC=", 19);         /* Hybrid per-process encoder override */
+ }
+ 
+ /* The cached answer for this process: 1 when it set NVMTL_PROCESS_ENV=1. Besides keeping the knobs, a release plugin then
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index 393654c..ef78af4 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -105,6 +105,13 @@ static uint16_t nvmtl_pci_vendor_of(io_service_t accel)
+ /* the vendor of the accelerator a Metal device was made on (0 if the port is neither of ours); the first one wins */
+ /* registry entry id of the accelerator this process is bound to; 0 = not bound (the first accelerator is used) */
+ uint64_t nvmtl_card_registry_id;
++uint16_t nvmtl_vk_probe_accelerator(mach_port_t accel)
++{
++    uint16_t v = 0;
++    if (accel && IOObjectConformsTo(accel, "NMXAccel")) { v = nvmtl_pci_vendor_of(accel); if (v != 0x1002 && v != 0x8086) v = 0; }
++    else if (accel && IOObjectConformsTo(accel, "NVAccel")) v = 0x10de;
++    return v;
++}
+ uint16_t nvmtl_vk_set_accelerator(mach_port_t accel)
+ {
+     uint16_t v = 0;
+@@ -2825,8 +2832,24 @@ static int nvmtl_gpu_headless(void)
+     static int h = -1;
+     /* AMD/Intel (NMXAccel): WindowServer draws into NMXGPU's framebuffer, so this device is always an app-only GPU */
+     if (h < 0 && nvmtl_vk_vendor() != 0x10de) { h = 1; nvlog("AMD/Intel GPU: IOSurfaces are copied out to system memory"); }
+-    if (h < 0) { int v = 0; size_t n = sizeof v; h = sysctlbyname("debug.nvaccel_headless", &v, &n, NULL, 0) == 0 && v;
+-                 if (h) nvlog("headless GPU: the display belongs to another GPU - IOSurfaces are copied out to system memory"); }
++    if (h != 0) {
++        int v = 0, piped = 0, nx = 1;
++        size_t n = sizeof v, np = sizeof piped, nn = sizeof nx;
++        int has_pipe = sysctlbyname("debug.nvaccel_heads_piped", &piped, &np, NULL, 0) == 0 && piped > 0;
++        int nv_hl = !has_pipe && (sysctlbyname("debug.nvaccel_headless", &v, &n, NULL, 0) == 0 && v);
++        int xe_active = sysctlbyname("debug.nmxaccel_headless", &nx, &nn, NULL, 0) == 0 && nx == 0;
++        const char *me = getprogname();
++        int is_ws = me && !strcmp(me, "WindowServer");
++        int cur = nv_hl || (xe_active && !is_ws);
++        if (cur != h) {
++            if (cur) nvlog("headless/dual-GPU sync (%s): IOSurfaces are copied out to system memory (nv_hl=%d piped=0x%x xe=%d ws=%d)",
++                           me ?: "?", nv_hl, piped, xe_active, is_ws);
++            else if (h > 0) nvlog("live display pipe active (%s): switching IOSurfaces to VRAM page-off (piped=0x%x)", me ?: "?", piped);
++        }
++        /* Latch permanently for non-WindowServer apps or once live display pipe is active */
++        if (!is_ws || cur == 0) h = cur;
++        else return cur;
++    }
+     return h;
+ }
+ int nvmtl_vk_surface_share_on(void)
