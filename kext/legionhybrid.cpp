@@ -28,6 +28,7 @@
 #include <libkern/c++/OSUnserialize.h>
 #include <libkern/libkern.h>
 #include <mach/kmod.h>
+#include <mach-o/loader.h>
 #include <string.h>
 #include <sys/sysctl.h>
 #include <sys/errno.h>
@@ -44,7 +45,7 @@ static void lhRegister(); static void lhUnregister();
 static void lhTryInstallRtd3Hook();
 static void lhUninstallRtd3Hook();
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(com.kslengyu.LegionHybrid, "0.4.0", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.kslengyu.LegionHybrid, "0.4.2", _start, _stop) }
 
 static char gLog[16384]; static size_t gLogLen;
 static IOLock *gLock; static IOLock *gRtd3Lock; static IOLock *gLogLock;
@@ -292,8 +293,13 @@ static thread_call_t gFbArmCall = nullptr;
 static int gFbProbeLeft = 0;
 static int gFbArmRetries = 0;
 static volatile bool gNeedsWakeReflip = false;
-static uint32_t gNhdaSaved[6] = {}; // cmd/cls, bar0, bar1, irq
-static bool gNhdaValid = false;
+static uint32_t gNhdaStdSaved[64] = {};
+static uint8_t  gNhdaMsiOff = 0;
+static uint8_t  gNhdaPcieOff = 0;
+static uint8_t  gNhdaSnoop4e = 0;
+static bool     gNhdaValid = false;
+static constexpr uint32_t kLhMsgNhdaRtd3WillOff = 0xe0004c40u;
+static constexpr uint32_t kLhMsgNhdaRtd3DidOn   = 0xe0004c41u;
 static uint32_t gPxsxStdSaved[64] = {};
 static uint16_t gPxsxRebarOff[6] = {};
 static uint32_t gPxsxRebarCtrl[6] = {};
@@ -414,6 +420,83 @@ static bool kernSysctlSetInt(const char *name, int val)
     return sysctlbyname(name, nullptr, nullptr, &val, sizeof(val)) == 0;
 }
 
+// Runtime Mach-O __TEXT,__text finder and masked pattern scanner for AuxKC kexts.
+static bool lhFindKextText(uintptr_t anyCodeAddr, uintptr_t *outTextStart, size_t *outTextSize)
+{
+    if (!anyCodeAddr || !outTextStart || !outTextSize) return false;
+    uintptr_t p = anyCodeAddr & ~(uintptr_t)0xfffu;
+    const uintptr_t kMinKext = (uintptr_t)0xffffff7f00000000ULL;
+    for (int page = 0; page < 64 && p >= kMinKext; page++, p -= 0x1000u) {
+        const struct mach_header_64 *mh = (const struct mach_header_64 *)p;
+        if (mh->magic != MH_MAGIC_64 || mh->cputype != CPU_TYPE_X86_64 ||
+            mh->filetype != MH_KEXT_BUNDLE || mh->ncmds == 0 || mh->ncmds > 64 ||
+            mh->sizeofcmds == 0 || mh->sizeofcmds >= 0x4000u) {
+            continue;
+        }
+        const uint8_t *lcPtr = (const uint8_t *)(p + sizeof(struct mach_header_64));
+        size_t rem = mh->sizeofcmds;
+        for (uint32_t i = 0; i < mh->ncmds && rem >= sizeof(struct load_command); i++) {
+            const struct load_command *lc = (const struct load_command *)lcPtr;
+            if (lc->cmdsize < sizeof(struct load_command) || lc->cmdsize > rem) break;
+            if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
+                const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+                if (strncmp(seg->segname, "__TEXT", 16) == 0) {
+                    if (seg->vmsize < 0x1000u || anyCodeAddr < p || anyCodeAddr >= p + seg->vmsize) {
+                        return false;
+                    }
+                    const size_t need = sizeof(struct segment_command_64) +
+                                        (size_t)seg->nsects * sizeof(struct section_64);
+                    if (seg->nsects > 32 || need > lc->cmdsize) return false;
+                    const struct section_64 *sec = (const struct section_64 *)(lcPtr + sizeof(struct segment_command_64));
+                    for (uint32_t s = 0; s < seg->nsects; s++) {
+                        if (strncmp(sec[s].sectname, "__text", 16) == 0) {
+                            if (sec[s].addr < seg->vmaddr || sec[s].size == 0) return false;
+                            const uint64_t rel = sec[s].addr - seg->vmaddr;
+                            if (rel > seg->vmsize || sec[s].size > seg->vmsize - rel) return false;
+                            *outTextStart = p + (uintptr_t)rel;
+                            *outTextSize  = (size_t)sec[s].size;
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+            }
+            lcPtr += lc->cmdsize;
+            rem -= lc->cmdsize;
+        }
+    }
+    return false;
+}
+
+static uintptr_t lhScanTextUnique(uintptr_t textStart, size_t textSize,
+                                  const uint8_t *pat, const uint8_t *mask, size_t len,
+                                  size_t *outHits)
+{
+    if (outHits) *outHits = 0;
+    if (!textStart || textSize < len || !pat || !mask || len == 0) return 0;
+    const uint8_t *buf = (const uint8_t *)textStart;
+    const size_t limit = textSize - len;
+    uintptr_t hit = 0;
+    size_t hits = 0;
+    for (size_t i = 0; i <= limit; i++) {
+        if ((buf[i] & mask[0]) != (pat[0] & mask[0])) continue;
+        bool ok = true;
+        for (size_t j = 1; j < len; j++) {
+            if ((buf[i + j] & mask[j]) != (pat[j] & mask[j])) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            hit = textStart + i;
+            hits++;
+            if (hits >= 2) break;
+        }
+    }
+    if (outHits) *outHits = hits;
+    return (hits == 1) ? hit : 0;
+}
+
 // Resolve functions inside NVRMFB's split AuxKC __TEXT segment via NVRMNVDAFramebuffer::MetaClass vtable.
 enum class NvFbFuncId {
     HotplugKick = 0,
@@ -474,6 +557,74 @@ static const NvFbLayout kNvFbLayouts[] = {
     },
 };
 
+static uintptr_t lhResolveNvFbFuncDynamic(uintptr_t vt0, NvFbFuncId id, size_t *outHits)
+{
+    if (outHits) *outHits = 0;
+    uintptr_t textStart = 0;
+    size_t textSize = 0;
+    if (!lhFindKextText(vt0, &textStart, &textSize)) return 0;
+
+    static const uint8_t kPatHotplug[40] = {
+        0x48,0x83,0x3d,0x00,0x00,0x00,0x00,0x00,0x74,0x38,0x55,0x48,0x89,0xe5,0x48,0x83,0xec,0x10,0x48,0xc7,
+        0x45,0xf8,0x00,0x00,0x00,0x00,0x48,0x8d,0x55,0xf8,0xbf,0xdc,0x05,0x00,0x00,0xbe,0x40,0x42,0x0f,0x00
+    };
+    static const uint8_t kMaskHotplug[40] = {
+        0xff,0xff,0xff,0x00,0x00,0x00,0x00,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+        0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff
+    };
+    static const uint8_t kPatHasDdc[38] = {
+        0x55,0x48,0x89,0xe5,0xf6,0x87,0x00,0x00,0x00,0x00,0x01,0x75,0x09,0xf6,0x87,0x00,0x00,0x00,0x00,0x01,
+        0x74,0x04,0x31,0xc0,0x5d,0xc3,0x66,0x83,0xbf,0x00,0x00,0x00,0x00,0x7f,0x0f,0x97,0xc0,0x5d,
+    };
+    static const uint8_t kMaskHasDdc[38] = {
+        0xff,0xff,0xff,0xff,0xff,0xff,0x00,0x00,0x00,0x00,0xff,0xff,0xff,0xff,0xff,0x00,0x00,0x00,0x00,0xff,
+        0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x00,0x00,0x00,0x00,0xff,0xff,0xff,0xff,0xff
+    };
+    static const uint8_t kPatSetDt[60] = {
+        0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xec,0x00,0x00,0x00,0x00,
+        0x48,0x8b,0x05,0x00,0x00,0x00,0x00,0x48,0x8b,0x00,0x48,0x89,0x45,0xd0,0xf6,0x87,0x00,0x00,0x00,0x00,
+        0x01,0x74,0x00,0x48,0x8b,0x05,0x00,0x00,0x00,0x00,0x48,0x8b,0x00,0x48,0x3b,0x45,0xd0,0x0f,0x85,0x00
+    };
+    static const uint8_t kMaskSetDt[60] = {
+        0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x00,0x00,0xff,0xff,
+        0xff,0xff,0xff,0x00,0x00,0x00,0x00,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x00,0x00,0xff,0xff,
+        0xff,0xff,0x00,0xff,0xff,0xff,0x00,0x00,0x00,0x00,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x00
+    };
+    static const uint8_t kPatSetMode[63] = {
+        0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xec,0x00,0x00,0x00,0x00,
+        0x41,0x89,0xd4,0x41,0x89,0xf7,0x48,0x89,0xfb,0x48,0x8b,0x05,0x00,0x00,0x00,0x00,0x48,0x8b,0x00,0x48,
+        0x89,0x45,0xd0,0x8b,0xb7,0x00,0x00,0x00,0x00,0x44,0x8b,0x87,0x00,0x00,0x00,0x00,0x4c,0x8d,0x35,0x00,
+        0x00,0x00,0x00
+    };
+    static const uint8_t kMaskSetMode[63] = {
+        0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x00,0x00,0xff,0xff,
+        0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x00,0x00,0x00,0x00,0xff,0xff,0xff,0xff,
+        0xff,0xff,0xff,0xff,0xff,0x00,0x00,0xff,0xff,0xff,0xff,0xff,0x00,0x00,0x00,0xff,0xff,0xff,0xff,0x00,
+        0x00,0x00,0x00
+    };
+    static const uint8_t kPatReflip[54] = {
+        0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec,0x18,0x49,0x89,0xfe,
+        0x48,0x83,0x3d,0x00,0x00,0x00,0x00,0x00,0x0f,0x84,0x00,0x00,0x00,0x00,0x48,0x8b,0x1d,0x00,0x00,0x00,
+        0x00,0x48,0x85,0xdb,0x0f,0x84,0x00,0x00,0x00,0x00,0x48,0x89,0xdf,0xe8
+    };
+    static const uint8_t kMaskReflip[54] = {
+        0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+        0xff,0xff,0xff,0x00,0x00,0x00,0x00,0xff,0xff,0xff,0x00,0x00,0xff,0xff,0xff,0xff,0xff,0x00,0x00,0x00,
+        0x00,0xff,0xff,0xff,0xff,0xff,0x00,0x00,0xff,0xff,0xff,0xff,0xff,0xff
+    };
+
+    const uint8_t *pat = nullptr, *mask = nullptr;
+    size_t len = 0;
+    switch (id) {
+    case NvFbFuncId::HotplugKick: pat = kPatHotplug; mask = kMaskHotplug; len = sizeof(kPatHotplug); break;
+    case NvFbFuncId::HasDdc:      pat = kPatHasDdc;  mask = kMaskHasDdc;  len = sizeof(kPatHasDdc);  break;
+    case NvFbFuncId::SetDt:       pat = kPatSetDt;   mask = kMaskSetDt;   len = sizeof(kPatSetDt);   break;
+    case NvFbFuncId::SetMode:     pat = kPatSetMode; mask = kMaskSetMode; len = sizeof(kPatSetMode); break;
+    case NvFbFuncId::Reflip:      pat = kPatReflip;  mask = kMaskReflip;  len = sizeof(kPatReflip);  break;
+    }
+    return lhScanTextUnique(textStart, textSize, pat, mask, len, outHits);
+}
+
 static uintptr_t lhResolveNvFbFunc(NvFbFuncId id, const char *tag)
 {
     const OSSymbol *sym = OSSymbol::withCStringNoCopy("NVRMNVDAFramebuffer");
@@ -514,7 +665,12 @@ static uintptr_t lhResolveNvFbFunc(NvFbFuncId id, const char *tag)
             return a0;
         }
     }
-    lhLog("%s: NVRMFB layout/prologue mismatch", tag);
+    size_t hits = 0;
+    if (const uintptr_t dyn = lhResolveNvFbFuncDynamic(vt[0], id, &hits)) {
+        lhLog("%s: NVRMFB resolved via dynamic scan (0x%lx)", tag, (unsigned long)dyn);
+        return dyn;
+    }
+    lhLog("%s: NVRMFB layout+dynamic scan mismatch (hits=%zu)", tag, hits);
     return 0;
 }
 
@@ -1189,34 +1345,96 @@ static void restorePxsxConfig()
     px->release();
 }
 
+static void notifyNhdaDriver(uint32_t msg)
+{
+    IOPCIDevice *nhda = pciByAcpi(kNHDAPci);
+    if (!nhda) return;
+    OSIterator *it = nhda->getClientIterator();
+    if (it) {
+        while (OSObject *obj = it->getNextObject()) {
+            if (IOService *client = OSDynamicCast(IOService, obj)) {
+                IOReturn r = client->message(msg, nhda, nullptr);
+                lhLog("NHDA RTD3 notify 0x%x -> 0x%x", (unsigned)msg, (unsigned)r);
+            }
+        }
+        it->release();
+    }
+    nhda->release();
+}
+
 static void saveNhdaConfig()
 {
     IOPCIDevice *nhda = pciByAcpi(kNHDAPci);
     if (!nhda) return;
     uint16_t vid = nhda->extendedConfigRead16(0x00);
     if (vid == 0x10de) {
-        gNhdaSaved[0] = nhda->extendedConfigRead16(0x04);
-        gNhdaSaved[1] = nhda->extendedConfigRead32(0x0c);
-        gNhdaSaved[2] = nhda->extendedConfigRead32(0x10);
-        gNhdaSaved[3] = nhda->extendedConfigRead32(0x14);
-        gNhdaSaved[4] = nhda->extendedConfigRead32(0x3c);
-        gNhdaValid = true;
+        nhda->saveDeviceState();
+        const uint16_t cmd = nhda->extendedConfigRead16(0x04);
+        if (!gNhdaValid || ((cmd & 0x0006u) == 0x0006u)) {
+            for (unsigned i = 0; i < 64; i++) {
+                gNhdaStdSaved[i] = nhda->extendedConfigRead32(i * 4);
+            }
+            UInt8 off = 0;
+            gNhdaMsiOff  = nhda->findPCICapability(0x05, &off) ? off : 0;
+            off = 0;
+            gNhdaPcieOff = nhda->findPCICapability(0x10, &off) ? off : 0;
+            gNhdaSnoop4e = nhda->extendedConfigRead8(0x4e);
+            gNhdaValid = true;
+            lhLog("NHDA saved D0 state: cmd=0x%04x msi@0x%02x pcie@0x%02x",
+                  cmd, gNhdaMsiOff, gNhdaPcieOff);
+        }
     }
     nhda->release();
 }
 
 static void restoreNhdaConfig()
 {
-    if (!gNhdaValid) return;
     IOPCIDevice *nhda = pciByAcpi(kNHDAPci);
     if (!nhda) return;
-    if (nhda->extendedConfigRead16(0x00) == 0x10de) {
-        nhda->extendedConfigWrite32(0x0c, gNhdaSaved[1]);
-        nhda->extendedConfigWrite32(0x10, gNhdaSaved[2]);
-        nhda->extendedConfigWrite32(0x14, gNhdaSaved[3]);
-        nhda->extendedConfigWrite32(0x3c, gNhdaSaved[4]);
-        nhda->extendedConfigWrite16(0x04, (uint16_t)gNhdaSaved[0]);
+    if (nhda->extendedConfigRead16(0x00) != 0x10de) {
+        nhda->release();
+        return;
     }
+    if (!gNhdaValid) {
+        nhda->restoreDeviceState();
+        nhda->release();
+        return;
+    }
+    nhda->restoreDeviceState();
+    nhda->extendedConfigWrite16(0x04, (uint16_t)(gNhdaStdSaved[1] & ~0x0007u));
+    nhda->extendedConfigWrite32(0x0c, gNhdaStdSaved[0x0c / 4]);
+    nhda->extendedConfigWrite32(0x10, gNhdaStdSaved[0x10 / 4]);
+    nhda->extendedConfigWrite32(0x14, gNhdaStdSaved[0x14 / 4]);
+    nhda->extendedConfigWrite32(0x3c, gNhdaStdSaved[0x3c / 4]);
+    nhda->extendedConfigWrite8(0x4e, gNhdaSnoop4e);
+    if (gNhdaPcieOff) {
+        uint16_t devCtl  = (uint16_t)(gNhdaStdSaved[(gNhdaPcieOff + 0x08) / 4] & 0xffffu);
+        uint16_t devCtl2 = (uint16_t)(gNhdaStdSaved[(gNhdaPcieOff + 0x28) / 4] & 0xffffu);
+        nhda->extendedConfigWrite16(gNhdaPcieOff + 0x08, devCtl);
+        nhda->extendedConfigWrite16(gNhdaPcieOff + 0x28, devCtl2);
+    }
+    if (gNhdaMsiOff) {
+        uint16_t msiCtl = (uint16_t)(gNhdaStdSaved[gNhdaMsiOff / 4] >> 16);
+        nhda->extendedConfigWrite32(gNhdaMsiOff + 0x04, gNhdaStdSaved[(gNhdaMsiOff + 0x04) / 4]);
+        if (msiCtl & 0x0080u) {
+            nhda->extendedConfigWrite32(gNhdaMsiOff + 0x08, gNhdaStdSaved[(gNhdaMsiOff + 0x08) / 4]);
+            nhda->extendedConfigWrite32(gNhdaMsiOff + 0x0c, gNhdaStdSaved[(gNhdaMsiOff + 0x0c) / 4]);
+            if (msiCtl & 0x0100u) {
+                nhda->extendedConfigWrite32(gNhdaMsiOff + 0x10, gNhdaStdSaved[(gNhdaMsiOff + 0x10) / 4]);
+            }
+        } else {
+            nhda->extendedConfigWrite32(gNhdaMsiOff + 0x08, gNhdaStdSaved[(gNhdaMsiOff + 0x08) / 4]);
+            if (msiCtl & 0x0100u) {
+                nhda->extendedConfigWrite32(gNhdaMsiOff + 0x0c, gNhdaStdSaved[(gNhdaMsiOff + 0x0c) / 4]);
+            }
+        }
+        nhda->extendedConfigWrite16(gNhdaMsiOff + 0x02, msiCtl);
+    }
+    nhda->extendedConfigWrite16(0x04, (uint16_t)(gNhdaStdSaved[1] & 0xffffu));
+    uint16_t cmdNow = nhda->extendedConfigRead16(0x04);
+    uint16_t msiNow = gNhdaMsiOff ? nhda->extendedConfigRead16(gNhdaMsiOff + 0x02) : 0;
+    lhLog("NHDA restored D0 state: cmd=0x%04x msi_ctl=0x%04x bar0=0x%08x",
+          cmdNow, msiNow, nhda->extendedConfigRead32(0x10));
     nhda->release();
 }
 
@@ -1238,6 +1456,7 @@ static IOReturn lhRtd3PowerOff()
     }
     maskRp01HotplugAndSaveBridge();
     savePxsxConfig();
+    notifyNhdaDriver(kLhMsgNhdaRtd3WillOff);
     saveNhdaConfig();
     // Arm RP01 D3 wake enable (WKEN=1) so POFF sets WAKG to ACPI GPE mode (ssdt17 _DSW/POFF)
     OSObject *dswArgs[3] = {
@@ -1254,6 +1473,7 @@ static IOReturn lhRtd3PowerOff()
     setLdis(true);
     if (rOff != kIOReturnSuccess) {
         lhLog("RTD3 _OFF: POFF returned 0x%x", (unsigned)rOff);
+        notifyNhdaDriver(kLhMsgNhdaRtd3DidOn);
         IOLockUnlock(gRtd3Lock);
         return rOff;
     }
@@ -1390,6 +1610,7 @@ static IOReturn lhRtd3PowerOn()
     }
     restorePxsxConfig();
     restoreNhdaConfig();
+    notifyNhdaDriver(kLhMsgNhdaRtd3DidOn);
 
     uint64_t t1_ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &t1_ns);
@@ -1492,6 +1713,122 @@ static const NvrmLayout kNvrmLayouts[] = {
     },
 };
 
+struct NvrmResolved {
+    const char *tag;
+    uintptr_t arm0;
+    size_t    dispHeadsOff;
+    size_t    dispHeadsNext;
+    size_t    armCallOff;
+    size_t    nvArmSlotOff;
+    uintptr_t pmEnter;
+    size_t    pmClosedOff;
+    size_t    pmWaitedOff;
+};
+
+static bool lhResolveNvrmDynamic(uintptr_t vt0, NvrmResolved *out)
+{
+    if (!vt0 || !out) return false;
+    uintptr_t textStart = 0;
+    size_t textSize = 0;
+    if (!lhFindKextText(vt0, &textStart, &textSize)) return false;
+
+    static const uint8_t kPatArm[67] = {
+        0x55,0x48,0x89,0xe5,0x48,0x83,0xec,0x40,0x48,0x89,0x7d,0x00,0x48,0x8d,0x05,0x00,0x00,0x00,0x00,0x48,
+        0x89,0x45,0x00,0x48,0x8d,0x05,0x00,0x00,0x00,0x00,0x48,0x89,0x45,0x00,0x48,0x8d,0x05,0x00,0x00,0x00,
+        0x00,0x48,0x89,0x45,0x00,0x48,0x8d,0x05,0x00,0x00,0x00,0x00,0x48,0x89,0x45,0x00,0x48,0x8d,0x05,0x00,
+        0x00,0x00,0x00,0x48,0x89,0x45,0x00
+    };
+    static const uint8_t kMaskArm[67] = {
+        0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x00,0xff,0xff,0xff,0x00,0x00,0x00,0x00,0xff,
+        0xff,0xff,0x00,0xff,0xff,0xff,0x00,0x00,0x00,0x00,0xff,0xff,0xff,0x00,0xff,0xff,0xff,0x00,0x00,0x00,
+        0x00,0xff,0xff,0xff,0x00,0xff,0xff,0xff,0x00,0x00,0x00,0x00,0xff,0xff,0xff,0x00,0xff,0xff,0xff,0x00,
+        0x00,0x00,0x00,0xff,0xff,0xff,0x00
+    };
+    size_t armHits = 0;
+    const uintptr_t arm0 = lhScanTextUnique(textStart, textSize, kPatArm, kMaskArm, sizeof(kPatArm), &armHits);
+    if (!arm0 || arm0 + 0x90u > textStart + textSize) return false;
+
+    static const uint8_t kPatArmCall[15] = {
+        0x48,0x8d,0x7d,0x00,0xe8,0x00,0x00,0x00,0x00,0x48,0x83,0xc4,0x40,0x5d,0xc3
+    };
+    static const uint8_t kMaskArmCall[15] = {
+        0xff,0xff,0xff,0x00,0xff,0x00,0x00,0x00,0x00,0xff,0xff,0xff,0xff,0xff,0xff
+    };
+    size_t callHits = 0;
+    const uintptr_t callSite = lhScanTextUnique(arm0 + 0x40u, 0x40u, kPatArmCall, kMaskArmCall, sizeof(kPatArmCall), &callHits);
+    if (!callSite) return false;
+    const size_t armCallOff = (size_t)((callSite + 4u) - arm0);
+
+    int32_t dispArmCall = 0;
+    memcpy(&dispArmCall, (const uint8_t *)arm0 + armCallOff + 1u, sizeof(dispArmCall));
+    const uintptr_t nvRtd3Arm = (uintptr_t)((intptr_t)(arm0 + armCallOff + 5u) + dispArmCall);
+    if (nvRtd3Arm < textStart || nvRtd3Arm + 0x200u > textStart + textSize) return false;
+
+    static const uint8_t kNvArmSlotSig[10] = {
+        0x48, 0x8b, 0x03, 0x48, 0x8b, 0x4b, 0x08, 0x48, 0x89, 0x0d
+    };
+    static const uint8_t kNvArmSlotMask[10] = {
+        0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff
+    };
+    size_t slotHits = 0;
+    const uintptr_t slotSite = lhScanTextUnique(nvRtd3Arm, 0x200u, kNvArmSlotSig, kNvArmSlotMask, sizeof(kNvArmSlotSig), &slotHits);
+    if (!slotSite) return false;
+
+    static const uint8_t kPatPm[64] = {
+        0x55,0x48,0x89,0xe5,0x41,0x56,0x53,0x4c,0x8b,0x35,0x00,0x00,0x00,0x00,0x31,0xdb,
+        0x4d,0x85,0xf6,0x74,0x00,0xe8,0x00,0x00,0x00,0x00,0x48,0x3b,0x05,0x00,0x00,0x00,
+        0x00,0x74,0x00,0x4c,0x89,0xf7,0xe8,0x00,0x00,0x00,0x00,0xf6,0x05,0x00,0x00,0x00,
+        0x00,0x01,0x74,0x00,0x48,0x8d,0x35,0x00,0x00,0x00,0x00,0xbf,0x01,0x00,0x00,0x00
+    };
+    static const uint8_t kMaskPm[64] = {
+        0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x00,0x00,0x00,0x00,0xff,0xff,
+        0xff,0xff,0xff,0xff,0x00,0xff,0x00,0x00,0x00,0x00,0xff,0xff,0xff,0x00,0x00,0x00,
+        0x00,0xff,0x00,0xff,0xff,0xff,0xff,0x00,0x00,0x00,0x00,0xff,0xff,0x00,0x00,0x00,
+        0x00,0xff,0xff,0x00,0xff,0xff,0xff,0x00,0x00,0x00,0x00,0xff,0xff,0xff,0xff,0xff
+    };
+    size_t pmHits = 0;
+    const uintptr_t pmEnter = lhScanTextUnique(textStart, textSize, kPatPm, kMaskPm, sizeof(kPatPm), &pmHits);
+    if (!pmEnter) return false;
+
+    out->tag = "dynamic";
+    out->arm0 = arm0;
+    out->dispHeadsOff = 0x0fu;
+    out->dispHeadsNext = 0x13u;
+    out->armCallOff = armCallOff;
+    out->nvArmSlotOff = (size_t)(slotSite - nvRtd3Arm);
+    out->pmEnter = pmEnter;
+    out->pmClosedOff = 0x2bu;
+    out->pmWaitedOff = 0x34u;
+    return true;
+}
+
+static bool lhResolveNvrmFast(const uintptr_t *vt, NvrmResolved *out)
+{
+    for (const NvrmLayout &ly : kNvrmLayouts) {
+        const uintptr_t a0  = vt[0]  + (ly.rtd3ArmOff - ly.vt0);
+        const uintptr_t a1  = vt[1]  - (ly.vt1 - ly.rtd3ArmOff);
+        const uintptr_t a17 = vt[17] + (ly.rtd3ArmOff - ly.vt17);
+        if (a0 != a1 || a0 != a17) continue;
+        const uint8_t *ab = (const uint8_t *)a0;
+        if (memcmp(ab, ly.armSig, sizeof(ly.armSig)) == 0 && ab[ly.armCallOff] == 0xe8) {
+            const uintptr_t pm0  = vt[0]  - (ly.vt0  - ly.pmEnterOff);
+            const uintptr_t pm1  = vt[1]  - (ly.vt1  - ly.pmEnterOff);
+            const uintptr_t pm17 = vt[17] - (ly.vt17 - ly.pmEnterOff);
+            out->tag = ly.version;
+            out->arm0 = a0;
+            out->dispHeadsOff = ly.dispHeadsOff;
+            out->dispHeadsNext = ly.dispHeadsNext;
+            out->armCallOff = ly.armCallOff;
+            out->nvArmSlotOff = ly.nvArmSlotOff;
+            out->pmEnter = (pm0 == pm1 && pm0 == pm17) ? pm0 : 0;
+            out->pmClosedOff = ly.pmClosedCheckOff;
+            out->pmWaitedOff = ly.pmWaitedLeaOff;
+            return true;
+        }
+    }
+    return false;
+}
+
 static void lhTryHookNvrmRtd3Heads()
 {
     if (!gArmed || !gRtd3BootArg || gNvrmHeadsHooked) return;
@@ -1503,61 +1840,50 @@ static void lhTryHookNvrmRtd3Heads()
     const uintptr_t *vt = *(const uintptr_t *const *)meta;
     if (!vt || !vt[0] || !vt[1] || !vt[17]) return;
 
-    const NvrmLayout *matched = nullptr;
-    uintptr_t arm0 = 0;
-    for (const NvrmLayout &ly : kNvrmLayouts) {
-        const uintptr_t a0  = vt[0]  + (ly.rtd3ArmOff - ly.vt0);
-        const uintptr_t a1  = vt[1]  - (ly.vt1 - ly.rtd3ArmOff);
-        const uintptr_t a17 = vt[17] + (ly.rtd3ArmOff - ly.vt17);
-        if (a0 != a1 || a0 != a17) continue;
-        const uint8_t *ab = (const uint8_t *)a0;
-        if (memcmp(ab, ly.armSig, sizeof(ly.armSig)) == 0 && ab[ly.armCallOff] == 0xe8) {
-            matched = &ly;
-            arm0 = a0;
-            break;
+    NvrmResolved res = {};
+    if (!lhResolveNvrmFast(vt, &res)) {
+        if (!lhResolveNvrmDynamic(vt[0], &res)) {
+            lhLog("RTD3 NVRM rtd3Arm layout+dynamic scan mismatch");
+            return;
         }
-    }
-    if (!matched) {
-        lhLog("RTD3 NVRM rtd3Arm layout/signature mismatch");
-        return;
+        lhLog("RTD3 NVRM resolved via dynamic scan (arm=0x%lx pm=0x%lx)",
+              (unsigned long)res.arm0, (unsigned long)res.pmEnter);
     }
 
+    const uintptr_t arm0 = res.arm0;
     const uint8_t *ab = (const uint8_t *)arm0;
     int32_t dispHeads = 0, dispArmCall = 0;
-    memcpy(&dispHeads, ab + matched->dispHeadsOff, sizeof(dispHeads));
-    memcpy(&dispArmCall, ab + matched->armCallOff + 1u, sizeof(dispArmCall));
-    const uintptr_t origHeads = (uintptr_t)((intptr_t)(arm0 + matched->dispHeadsNext) + dispHeads);
-    const uintptr_t nvRtd3Arm = (uintptr_t)((intptr_t)(arm0 + matched->armCallOff + 5u) + dispArmCall);
+    memcpy(&dispHeads, ab + res.dispHeadsOff, sizeof(dispHeads));
+    memcpy(&dispArmCall, ab + res.armCallOff + 1u, sizeof(dispArmCall));
+    const uintptr_t origHeads = (uintptr_t)((intptr_t)(arm0 + res.dispHeadsNext) + dispHeads);
+    const uintptr_t nvRtd3Arm = (uintptr_t)((intptr_t)(arm0 + res.armCallOff + 5u) + dispArmCall);
 
     const uint8_t *nb = (const uint8_t *)nvRtd3Arm;
     static const uint8_t kNvArmSlotSig[10] = {
         0x48, 0x8b, 0x03, 0x48, 0x8b, 0x4b, 0x08, 0x48, 0x89, 0x0d
     };
-    if (memcmp(nb + matched->nvArmSlotOff, kNvArmSlotSig, sizeof(kNvArmSlotSig)) != 0) {
-        lhLog("RTD3 NVRM %s _nv_rtd3_arm g_ops+8 signature mismatch", matched->version);
+    if (memcmp(nb + res.nvArmSlotOff, kNvArmSlotSig, sizeof(kNvArmSlotSig)) != 0) {
+        lhLog("RTD3 NVRM %s _nv_rtd3_arm g_ops+8 signature mismatch", res.tag);
         return;
     }
     int32_t dispSlot = 0;
-    memcpy(&dispSlot, nb + matched->nvArmSlotOff + sizeof(kNvArmSlotSig), sizeof(dispSlot));
-    uintptr_t *slot = (uintptr_t *)((intptr_t)(nvRtd3Arm + matched->nvArmSlotOff + sizeof(kNvArmSlotSig) + 4u) + dispSlot);
+    memcpy(&dispSlot, nb + res.nvArmSlotOff + sizeof(kNvArmSlotSig), sizeof(dispSlot));
+    uintptr_t *slot = (uintptr_t *)((intptr_t)(nvRtd3Arm + res.nvArmSlotOff + sizeof(kNvArmSlotSig) + 4u) + dispSlot);
     if (*slot != origHeads) {
         lhLog("RTD3 NVRM %s g_ops+8 not armed yet or unexpected (*slot=0x%lx vs 0x%lx)",
-              matched->version, (unsigned long)*slot, (unsigned long)origHeads);
+              res.tag, (unsigned long)*slot, (unsigned long)origHeads);
         return;
     }
     gNvrmRtd3HeadsSlot = slot;
     gOrigNvrmRtd3Heads = (NvrmRtd3HeadsFn)origHeads;
     *gNvrmRtd3HeadsSlot = (uintptr_t)&lhHookedNvrmRtd3Heads;
     gNvrmHeadsHooked = 1;
-    lhLog("RTD3 NVRM %s g_ops.rtd3Heads hooked (slot=%p orig=0x%lx)", matched->version, (void *)slot, (unsigned long)origHeads);
-    IOLog("LegionHybrid: RTD3 NVRM %s rtd3Heads filter armed\n", matched->version);
+    lhLog("RTD3 NVRM %s g_ops.rtd3Heads hooked (slot=%p orig=0x%lx)", res.tag, (void *)slot, (unsigned long)origHeads);
+    IOLog("LegionHybrid: RTD3 NVRM %s rtd3Heads filter armed\n", res.tag);
 
-    const uintptr_t pm0  = vt[0]  - (matched->vt0  - matched->pmEnterOff);
-    const uintptr_t pm1  = vt[1]  - (matched->vt1  - matched->pmEnterOff);
-    const uintptr_t pm17 = vt[17] - (matched->vt17 - matched->pmEnterOff);
-    const uint8_t *pb = (pm0 == pm1 && pm0 == pm17) ? (const uint8_t *)pm0 : nullptr;
-    const size_t cOff = matched->pmClosedCheckOff;
-    const size_t wOff = matched->pmWaitedLeaOff;
+    const uint8_t *pb = (const uint8_t *)res.pmEnter;
+    const size_t cOff = res.pmClosedOff;
+    const size_t wOff = res.pmWaitedOff;
     if (pb &&
         pb[0] == 0x55 && pb[1] == 0x48 && pb[2] == 0x89 && pb[3] == 0xe5 &&
         pb[4] == 0x41 && pb[5] == 0x56 && pb[6] == 0x53 &&
@@ -1566,13 +1892,13 @@ static void lhTryHookNvrmRtd3Heads()
         int32_t dispClosed = 0, dispWaited = 0;
         memcpy(&dispClosed, pb + cOff + 2u, sizeof(dispClosed));
         memcpy(&dispWaited, pb + wOff + 3u, sizeof(dispWaited));
-        gNvPmClosedPtr = (const volatile uint8_t *)((intptr_t)(pm0 + cOff + 7u) + dispClosed);
-        gNvPmWaitedPtr = (const volatile int64_t *)((intptr_t)(pm0 + wOff + 7u) + dispWaited);
+        gNvPmClosedPtr = (const volatile uint8_t *)((intptr_t)(res.pmEnter + cOff + 7u) + dispClosed);
+        gNvPmWaitedPtr = (const volatile int64_t *)((intptr_t)(res.pmEnter + wOff + 7u) + dispWaited);
         gLastNvPmWaited = *gNvPmWaitedPtr;
         lhLog("RTD3 NVRM %s PM-gate tracked (closed=%p waited=%p init=%lld)",
-              matched->version, (const void *)gNvPmClosedPtr, (const void *)gNvPmWaitedPtr, (long long)gLastNvPmWaited);
+              res.tag, (const void *)gNvPmClosedPtr, (const void *)gNvPmWaitedPtr, (long long)gLastNvPmWaited);
     } else {
-        lhLog("RTD3 NVRM %s PM-gate signature mismatch", matched->version);
+        lhLog("RTD3 NVRM %s PM-gate signature mismatch", res.tag);
     }
 }
 
@@ -1986,6 +2312,60 @@ static void command(char *cmd)
         return;
     }
     if (!strcmp(tok[0], "nv")) { lhLog("NVIDIA GPU on PCI: %s", nvidiaPresent() ? "yes" : "no"); return; }
+    if (!strcmp(tok[0], "scantest")) {
+        int passed = 0;
+        const OSSymbol *fbSym = OSSymbol::withCStringNoCopy("NVRMNVDAFramebuffer");
+        const OSMetaClass *fbMeta = fbSym ? OSMetaClass::getMetaClassWithName(fbSym) : nullptr;
+        if (fbSym) fbSym->release();
+        if (fbMeta) {
+            const uintptr_t *fvt = *(const uintptr_t *const *)fbMeta;
+            struct { NvFbFuncId id; const char *name; } fbList[5] = {
+                { NvFbFuncId::HotplugKick, "NVRMFB::HotplugKick" },
+                { NvFbFuncId::HasDdc,      "NVRMFB::HasDdc" },
+                { NvFbFuncId::SetDt,       "NVRMFB::SetDt" },
+                { NvFbFuncId::SetMode,     "NVRMFB::SetMode" },
+                { NvFbFuncId::Reflip,      "NVRMFB::Reflip" },
+            };
+            for (const auto &it : fbList) {
+                const uintptr_t tbl = lhResolveNvFbFunc(it.id, "scantest");
+                size_t hits = 0;
+                const uintptr_t dyn = (fvt && fvt[0]) ? lhResolveNvFbFuncDynamic(fvt[0], it.id, &hits) : 0;
+                const bool ok = (tbl != 0 && dyn == tbl);
+                if (ok) passed++;
+                lhLog("scantest %s: %s (dyn=0x%lx tbl=0x%lx hits=%zu)",
+                      it.name, ok ? "MATCH" : "MISMATCH",
+                      (unsigned long)dyn, (unsigned long)tbl, hits);
+            }
+        } else {
+            lhLog("scantest NVRMFB: metaclass not loaded");
+        }
+        const OSSymbol *rmSym = OSSymbol::withCStringNoCopy("NVRM");
+        const OSMetaClass *rmMeta = rmSym ? OSMetaClass::getMetaClassWithName(rmSym) : nullptr;
+        if (rmSym) rmSym->release();
+        if (rmMeta) {
+            const uintptr_t *rvt = *(const uintptr_t *const *)rmMeta;
+            NvrmResolved tblRes = {}, dynRes = {};
+            const bool haveTbl = (rvt && rvt[0] && rvt[1] && rvt[17]) && lhResolveNvrmFast(rvt, &tblRes);
+            const bool haveDyn = (rvt && rvt[0]) && lhResolveNvrmDynamic(rvt[0], &dynRes);
+            const bool okArm = haveTbl && haveDyn &&
+                               dynRes.arm0 == tblRes.arm0 &&
+                               dynRes.armCallOff == tblRes.armCallOff &&
+                               dynRes.nvArmSlotOff == tblRes.nvArmSlotOff;
+            if (okArm) passed++;
+            lhLog("scantest NVRM::rtd3Arm: %s (dyn=0x%lx tbl=0x%lx call=0x%zx slot=0x%zx)",
+                  okArm ? "MATCH" : "MISMATCH", (unsigned long)dynRes.arm0,
+                  (unsigned long)tblRes.arm0, dynRes.armCallOff, dynRes.nvArmSlotOff);
+            const bool okPm = haveTbl && haveDyn && dynRes.pmEnter == tblRes.pmEnter;
+            if (okPm) passed++;
+            lhLog("scantest NVRM::pmEnter: %s (dyn=0x%lx tbl=0x%lx)",
+                  okPm ? "MATCH" : "MISMATCH", (unsigned long)dynRes.pmEnter,
+                  (unsigned long)tblRes.pmEnter);
+        } else {
+            lhLog("scantest NVRM: metaclass not loaded");
+        }
+        lhLog("scantest: passed %d/7", passed);
+        return;
+    }
     if (!strcmp(tok[0], "fbprobe")) {
         if (!gArmed) lhLog("refused: fbprobe requires legionhybrid=arm");
         else {
@@ -2013,6 +2393,18 @@ static void command(char *cmd)
         return;
     }
     if (!strcmp(tok[0], "link")) { rp01Link(); return; }
+    if (!strcmp(tok[0], "nhdamsg") && nt == 2) {
+        if (!gArmed) {
+            lhLog("refused: nhdamsg requires legionhybrid=arm");
+        } else if (!strcmp(tok[1], "off")) {
+            notifyNhdaDriver(kLhMsgNhdaRtd3WillOff);
+        } else if (!strcmp(tok[1], "on")) {
+            notifyNhdaDriver(kLhMsgNhdaRtd3DidOn);
+        } else {
+            lhLog("usage: nhdamsg off|on");
+        }
+        return;
+    }
     if (!strcmp(tok[0], "rescan")) { rescanRp01(); return; }
     if (!strcmp(tok[0], "ldis") && nt == 2) {
         if (!gArmed) lhLog("refused: ldis changes the root port; boot with legionhybrid=arm");

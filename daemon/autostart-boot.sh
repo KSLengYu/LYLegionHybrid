@@ -9,6 +9,16 @@ L=$D/autostart.log
 log() { echo "$(date "+%F %T") $*" >> "$L"; }
 off() { touch "$D/autostart-off"; log "autostart switched OFF: $*"; sync; exit 0; }
 
+cpupower_safe_bind() {
+  local st hc
+  st=$(sysctl -n debug.legioncpu.status 2>/dev/null || echo "")
+  hc=$(sysctl -n debug.legioncpu.hwpcheck 2>/dev/null || echo "1")
+  case "$st" in
+    *"(bind,"*) [ "${hc:-1}" = "0" ] && return 0 ;;
+  esac
+  return 1
+}
+
 parse_etime_sec() {
   local raw="${1// /}"
   local days=0 rest="$raw"
@@ -251,23 +261,25 @@ if [ "${frames:-0}" -gt 0 ] && [ -n "$latest_run" ] && [ -n "$ws_after" ] && [ "
   if [ ! -e "$D/hybrid-auto-off" ] && [ -x /usr/local/bin/legion-dgpu ]; then
     edgp=$(sysctl -n debug.legionhybrid_edgp 2>/dev/null || echo "")
     boot_age=$(boot_age_sec)
-    if [ "$edgp" = "1" ]; then
+    if cpupower_safe_bind; then
+      target_age=10
+      log "hybrid: LegionCpuPower bind mode active (hwpcheck=0), fast target_age=10s"
+    elif [ "$edgp" = "1" ]; then
       target_age=23
       [ "${boot_age:-0}" -ge 50 ] && target_age=85
-      while [ "$(boot_age_sec)" -lt "$target_age" ]; do
-        sleep 1
-      done
-      boot_age=$(boot_age_sec)
-      log "hybrid: external display detected (EDGP=1) at boot_age=${boot_age}s, enabling RTX 5070 (legion-dgpu on)"
     else
       # No external display (EDGP=0/unknown): enter headless mode around ~20s uptime
       # (still avoid the ~60-66s LegionCpuPower hwpcheck window if boot already crossed 50s).
       target_age=20
       [ "${boot_age:-0}" -ge 50 ] && target_age=85
-      while [ "$(boot_age_sec)" -lt "$target_age" ]; do
-        sleep 1
-      done
-      boot_age=$(boot_age_sec)
+    fi
+    while [ "$(boot_age_sec)" -lt "$target_age" ]; do
+      sleep 1
+    done
+    boot_age=$(boot_age_sec)
+    if [ "$edgp" = "1" ]; then
+      log "hybrid: external display detected (EDGP=1) at boot_age=${boot_age}s, enabling RTX 5070 (legion-dgpu on)"
+    else
       log "hybrid: headless mode (EDGP=${edgp:-?}) at boot_age=${boot_age}s, enabling RTX 5070 (legion-dgpu on)"
     fi
     if /usr/local/bin/legion-dgpu on >> "$L" 2>&1; then

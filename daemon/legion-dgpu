@@ -14,6 +14,16 @@ need_root() {
     [ "$(id -u)" = 0 ] || { echo "Please run with sudo: sudo $0 $*" >&2; exit 1; }
 }
 
+cpupower_safe_bind() {
+    local st hc
+    st=$(sysctl -n debug.legioncpu.status 2>/dev/null || echo "")
+    hc=$(sysctl -n debug.legioncpu.hwpcheck 2>/dev/null || echo "1")
+    case "$st" in
+        *"(bind,"*) [ "${hc:-1}" = "0" ] && return 0 ;;
+    esac
+    return 1
+}
+
 lh() {
     sysctl -w debug.legionhybrid="$*" >/dev/null || return 1
 }
@@ -93,16 +103,22 @@ cmd_on() {
     local lsts; lsts=$(cfg_val 0x52 2)
     [ -n "$lsts" ] && [ $(( lsts & 0x2000 )) -eq 0 ] || { echo "ABORT: DLLA already set (LSTS=$lsts)" | tee -a "$LOG"; exit 5; }
 
-    local saved_hwp saved_hwpcheck
-    saved_hwp=$(sysctl -n debug.legioncpu.hwp 2>/dev/null || echo "")
-    saved_hwpcheck=$(sysctl -n debug.legioncpu.hwpcheck 2>/dev/null || echo "")
+    local saved_hwp="" saved_hwpcheck="" paused_cpupower=0
     restore_cpupower() {
+        [ "$paused_cpupower" -eq 1 ] || return 0
         [ -n "${saved_hwpcheck:-}" ] && sysctl -w debug.legioncpu.hwpcheck="$saved_hwpcheck" >/dev/null 2>&1 || true
         [ -n "${saved_hwp:-}" ] && sysctl -w debug.legioncpu.hwp="$saved_hwp" >/dev/null 2>&1 || true
     }
-    trap restore_cpupower EXIT
-    [ -n "$saved_hwpcheck" ] && sysctl -w debug.legioncpu.hwpcheck=0 >/dev/null 2>&1 || true
-    [ -n "$saved_hwp" ] && sysctl -w debug.legioncpu.hwp=0 >/dev/null 2>&1 || true
+    if cpupower_safe_bind; then
+        echo "LegionCpuPower bind mode active: skipping hwp pause" | tee -a "$LOG"
+    else
+        saved_hwp=$(sysctl -n debug.legioncpu.hwp 2>/dev/null || echo "")
+        saved_hwpcheck=$(sysctl -n debug.legioncpu.hwpcheck 2>/dev/null || echo "")
+        paused_cpupower=1
+        trap restore_cpupower EXIT
+        [ -n "$saved_hwpcheck" ] && sysctl -w debug.legioncpu.hwpcheck=0 >/dev/null 2>&1 || true
+        [ -n "$saved_hwp" ] && sysctl -w debug.legioncpu.hwp=0 >/dev/null 2>&1 || true
+    fi
 
     lh ldis 0
     local lctl; lctl=$(cfg_val 0x50 2)
