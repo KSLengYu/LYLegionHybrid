@@ -37,16 +37,27 @@ if ! kmutil showloaded --list-only 2>/dev/null | grep -qE "org\.watchthelight\.X
 fi
 
 CUR=$(sysctl -n debug.xegfx_stage 2>/dev/null || echo 0)
-if [ "$CUR" -lt 7 ]; then
-  echo "--> setting debug.xegfx_stage=7 (from $CUR)"
-  sysctl -w "debug.xegfx_stage=7"
-  for _ in $(seq 1 1200); do
-    [ "$(sysctl -n debug.xegfx_running 2>/dev/null || echo 0)" = "0" ] && break
-    sleep 0.05
-  done
-  [ "$(sysctl -n debug.xegfx_running 2>/dev/null || echo 0)" = "0" ] || die "stage 7 timed out"
-fi
-[ "$(sysctl -n debug.xegfx_stage 2>/dev/null)" = "7" ] || die "debug.xegfx_stage did not reach 7"
+for s in 1 2 3 4 5 6 7; do
+  if [ "$CUR" -lt "$s" ]; then
+    for try in 1 2 3; do
+      echo "--> setting debug.xegfx_stage=$s (from $CUR, try $try/3)"
+      sysctl -w "debug.xegfx_stage=$s"
+      for _ in $(seq 1 1200); do
+        [ "$(sysctl -n debug.xegfx_running 2>/dev/null || echo 0)" = "0" ] && break
+        sleep 0.05
+      done
+      [ "$(sysctl -n debug.xegfx_running 2>/dev/null || echo 0)" = "0" ] || die "stage $s timed out"
+      CUR=$(sysctl -n debug.xegfx_stage 2>/dev/null || echo 0)
+      [ "$CUR" -ge "$s" ] && break
+      [ "$try" -lt 3 ] && sleep 1
+    done
+    if [ "$CUR" -lt "$s" ]; then
+      echo "debug.xegfx_results=$(sysctl -n debug.xegfx_results 2>/dev/null || echo unavailable)"
+      die "debug.xegfx_stage did not reach $s (stuck at $CUR)"
+    fi
+  fi
+done
+[ "$(sysctl -n debug.xegfx_stage 2>/dev/null || echo 0)" = "7" ] || die "debug.xegfx_stage did not reach 7"
 
 echo "==> 2. Checking NMXAccel, XeGfxAGDC, and XeGfxIntelFramebuffer..."
 for _ in $(seq 1 80); do ioreg -r -c NMXAccel -d 1 | grep -q "NMXAccel" && break; sleep 0.05; done

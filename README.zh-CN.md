@@ -43,7 +43,9 @@ sudo bash daemon/install.sh
 - 基准与压测（`v0.5` 基线）：随航三屏拖动外屏 `198–199 FPS` / 内屏 `163.47 FPS`；Geekbench 7 Metal 核显 `12,075` / RTX 5070 `90,524`；`I-116` 45 秒负载 `23` 轮、`109 W` / `102 °C`，`0` 掉驱动。
 - **xegfx-displayd** 的闲置 `0-nit` 熄屏（`debug.xeintelfb_blank=1`）与输入唤醒已在实机验证（原 `301` 秒实测；现默认 `1200` 秒 / 20 分钟，支持 `xeoled_idle=<秒>` `boot-arg` 或 `/Library/XeGfx/desktop/oled-idle-sec` 覆盖）。
 - 外接屏 10-bit 与 VRR（`nvfb10bit=1 nvfbvrr=1`）：`LG ULTRAGEAR 2560x1440 @ 200 Hz` 实机日志确认 `NVRM-fb: 10-bit scanout on mode changes`，`iop_flip=1`。
-- RTX 5070 DP/HDMI 音频（`10de:22eb`）：搭配 **VoodooHDA 3.7.3** 与 **LegionHybrid 0.4.2** 已在线，热插拔 `nid=5` 从 95 字节 ELD 解析出 `LG ULTRAGEAR`，`nhdamsg off/on` 挂起恢复无报错且恢复后实测 `LG ULTRAGEAR` `48000 Hz` 播放通过（`96,000` 帧 / `2.06 s`）。
+- RTX 5070 DP/HDMI 音频（`10de:22eb`）：搭配 **VoodooHDA 3.7.6**（[KSLengYu/VoodooHDA-Legion](https://github.com/KSLengYu/VoodooHDA-Legion)）与 **LegionHybrid 0.4.2** 已在线，`nid=5` 从 95 字节 ELD 解析出 `LG ULTRAGEAR`（`IOAudioStreamTerminalType = 1538` DisplayPort 图标 + 64 位软音量/静音），`nhdamsg off/on` 挂起恢复无报错且恢复后 `48000 Hz` 播放通过（`96,000` 帧 / `2.06 s`）。
+- 外接显示器原生亮度（[KSLengYu/LegionMonitorHID](https://github.com/KSLengYu/LegionMonitorHID)，**0.2.2+**）：不依赖后台常驻软件，通过 VESA HID `0x82:0x10` 对接内核 I2C DDC `0x10`，实测 `LG ULTRAGEAR` 控制中心与系统设置滑块可用（`DisplayServicesSetBrightness(0.7469)` 将实体 DDC 从 `83/100` 调至 `62/100` 并恢复 `83/100`）。
+- **xegfx-desktop-on** 按 `1..7` 逐级步进 `debug.xegfx_stage`，每级最多重试 3 次（间隔 `1 s`），失败时输出 `debug.xegfx_results` 兜底偶发 stage `5 -> 6` 卡住。
 - 独显 `D3cold` 唤醒硬编解码（`mickys/nvenc`）：`vtprobe` 通过，`vtencfile` 实测 `avc1` 1390 fps、`hvc1` 1146 fps、`av01`（`org.nvenc.videoencoder.av1`）1243 fps；**OBS 33.0.3** 实机录制（`1280x720` @ 30 fps）通过 `org.nvenc.videoencoder.avc`（`1697.4 kbps`、`6.666 s`、200 帧、`1,556,087 B`）、`org.nvenc.videoencoder.hevc`（`1432.9 kbps`、`6.900 s`、207 帧、`1,382,520 B`）以及 `--minimize-to-tray` 零在屏窗口模式（`1478.6 kbps`、`8.020 s`、`1,642,516 B`）出片验证，OBS 内置 `mac-videotoolbox` 仅暴露 H.264/HEVC（`av01` 由 `vtencfile` 验证）。
 
 ## 已知局限与待验证项
