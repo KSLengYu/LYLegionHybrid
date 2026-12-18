@@ -28,13 +28,61 @@ lh() {
     sysctl -w debug.legionhybrid="$*" >/dev/null || return 1
 }
 
-lh_last_val() {
-    sysctl -n debug.legionhybrid_log | awk 'NF{line=$0} END{print line}' | sed -E 's/.* -> 0x[0-9a-f]+ //'
+lh_eval_val() {
+    local node="$1" method="$2" val="" attempt
+    shift 2
+    for attempt in 1 2 3; do
+        lh eval "$node" "$method" "$@" || return 1
+        val=$(sysctl -n debug.legionhybrid_log | awk -v prefix="$node $method(" '
+            index($0, prefix) && match($0, / -> 0x[0-9a-f]+ /) {
+                line = substr($0, RSTART + RLENGTH)
+                gsub(/[[:space:]]+$/, "", line)
+            }
+            END { print line }
+        ')
+        if [ -n "$val" ]; then
+            printf '%s\n' "$val"
+            return 0
+        fi
+        sleep 0.05
+    done
+    return 1
 }
 
 cfg_val() {
-    lh cfg /PC00/RP01@60000 "$1" "$2" || return 1
-    sysctl -n debug.legionhybrid_log | awk 'NF{line=$0} END{print line}' | sed -nE 's/.*= (0x[0-9a-f]+)/\1/p'
+    local off="$1" size="$2" needle val="" attempt
+    needle="cfg /PC00/RP01@60000 +${off}/${size} = "
+    for attempt in 1 2 3; do
+        lh cfg /PC00/RP01@60000 "$off" "$size" || return 1
+        val=$(sysctl -n debug.legionhybrid_log | awk -v needle="$needle" '
+            (pos = index($0, needle)) > 0 {
+                rest = substr($0, pos + length(needle))
+                if (match(rest, /^0x[0-9a-fA-F]+/)) {
+                    val = substr(rest, RSTART, RLENGTH)
+                }
+            }
+            END { print val }
+        ')
+        if [ -n "$val" ]; then
+            printf '%s\n' "$val"
+            return 0
+        fi
+        sleep 0.05
+    done
+    return 1
+}
+
+lh_nv_present() {
+    lh nv 2>/dev/null || return 1
+    local ans
+    ans=$(sysctl -n debug.legionhybrid_log | awk -v needle="NVIDIA GPU on PCI: " '
+        (pos = index($0, needle)) > 0 {
+            ans = substr($0, pos + length(needle))
+            gsub(/[[:space:]]+$/, "", ans)
+        }
+        END { print ans }
+    ')
+    [ "$ans" = "yes" ]
 }
 
 cmd_status() {
@@ -87,18 +135,15 @@ cmd_on() {
     ioreg -r -c XeGfxIntelFramebuffer -d 1 2>/dev/null | grep -q "\"IOFBDependentIndex\" = 0" || {
         echo "ABORT: XeGfxIntelFramebuffer does not own display0" | tee -a "$LOG"; exit 4
     }
-    if lh nv 2>/dev/null && sysctl -n debug.legionhybrid_log | awk 'NF{line=$0} END{print line}' | grep -q ": yes"; then
+    if lh_nv_present; then
         echo "RTX 5070 already on PCI" | tee -a "$LOG"
         return 0
     fi
-    lh eval "$EC0" REJF 2
-    local r2; r2=$(lh_last_val)
+    local r2; r2=$(lh_eval_val "$EC0" REJF 2)
     [ "$r2" = "0x0" ] || { echo "ABORT: EC HPFF REJF(2)=$r2 != 0x0" | tee -a "$LOG"; exit 5; }
-    lh eval "$RP01" GPPR
-    local gppr; gppr=$(lh_last_val)
+    local gppr; gppr=$(lh_eval_val "$RP01" GPPR)
     [ "$gppr" = "0x1" ] || { echo "ABORT: RP01 GPPR=$gppr != 0x1" | tee -a "$LOG"; exit 5; }
-    lh eval "$RP01" PSTA
-    local psta; psta=$(lh_last_val)
+    local psta; psta=$(lh_eval_val "$RP01" PSTA)
     [ "$psta" = "0x0" ] || { echo "ABORT: RP01 PSTA=$psta != 0x0" | tee -a "$LOG"; exit 5; }
     local lsts; lsts=$(cfg_val 0x52 2)
     [ -n "$lsts" ] && [ $(( lsts & 0x2000 )) -eq 0 ] || { echo "ABORT: DLLA already set (LSTS=$lsts)" | tee -a "$LOG"; exit 5; }
@@ -155,7 +200,7 @@ cmd_on() {
     lh rescan
     local rc=7
     for i in $(seq 1 80); do
-        if lh nv 2>/dev/null && sysctl -n debug.legionhybrid_log | awk 'NF{line=$0} END{print line}' | grep -q ": yes"; then
+        if lh_nv_present; then
             echo "RTX 5070 enumerated on PCI (poll #$i)" | tee -a "$LOG"
             rc=0
             break
