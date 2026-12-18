@@ -43,12 +43,12 @@ sudo bash daemon/install.sh
 - Benchmarks and stress on **v0.5**: 3-display Sidecar drag `198–199 FPS` (external) / `163.47 FPS` (internal); Geekbench 7 Metal `12,075` (Xe) / `90,524` (RTX 5070); `I-116` 45 s load `23` passes at `109 W` / `102 C` with `0` drops.
 - Idle OLED 0-nit panel blanking (`debug.xeintelfb_blank=1`) verified in **xegfx-displayd** after 301 s idle (now defaults to `1200` s / 20 min; override via `xeoled_idle=<sec>` boot-arg or `/Library/XeGfx/desktop/oled-idle-sec`).
 - External display 10-bit & VRR (`nvfb10bit=1 nvfbvrr=1`): verified on `LG ULTRAGEAR 2560x1440 @ 200 Hz` (`NVRM-fb: 10-bit scanout on mode changes`, `iop_flip=1`).
-- RTX 5070 DP/HDMI audio (`10de:22eb`): online with **VoodooHDA 3.7.3** + **LegionHybrid 0.4.2** (`LG ULTRAGEAR` extracted from 95-byte standard ELD on `nid=5`, `nhdamsg off/on` RTD3 suspend/resume verified without errors).
-- Hardware video decode/encode on `D3cold` wake (`mickys/nvenc`): `vtprobe` passed and `vtencfile` measured `avc1` 1390 fps, `hvc1` 1146 fps, and `av01` (`org.nvenc.videoencoder.av1`) 1243 fps; **OBS 33.0.3** live recording (`1280x720` @ 30 fps) verified on `org.nvenc.videoencoder.avc` (`1697.4 kbps`, `6.666 s`, 200 frames, `1,556,087 B`) and `org.nvenc.videoencoder.hevc` (`1432.9 kbps`, `6.900 s`, 207 frames, `1,382,520 B`), while OBS `mac-videotoolbox` exposes H.264/HEVC only (`av01` verified via `vtencfile`).
+- RTX 5070 DP/HDMI audio (`10de:22eb`): online with **VoodooHDA 3.7.3** + **LegionHybrid 0.4.2** (`LG ULTRAGEAR` extracted from 95-byte standard ELD on `nid=5`; `nhdamsg off/on` suspend/resume passed without errors and resumed `LG ULTRAGEAR` CoreAudio playback at `48000 Hz`, `96,000` frames / `2.06 s`).
+- Hardware video decode/encode on `D3cold` wake (`mickys/nvenc`): `vtprobe` passed and `vtencfile` measured `avc1` 1390 fps, `hvc1` 1146 fps, and `av01` (`org.nvenc.videoencoder.av1`) 1243 fps; **OBS 33.0.3** live recording (`1280x720` @ 30 fps) verified on `org.nvenc.videoencoder.avc` (`1697.4 kbps`, `6.666 s`, 200 frames, `1,556,087 B`), `org.nvenc.videoencoder.hevc` (`1432.9 kbps`, `6.900 s`, 207 frames, `1,382,520 B`), and `--minimize-to-tray` with `0` on-screen windows (`1478.6 kbps`, `8.020 s`, `1,642,516 B`), while OBS `mac-videotoolbox` exposes H.264/HEVC only (`av01` verified via `vtencfile`).
 
 ## Known issues and limitations
 
-- Window-minimize hide behavior remains unverified on **LegionHybrid 0.4.2**.
+- Interactive Dock window-minimize animation in GUI remains unverified on **LegionHybrid 0.4.2** (`--minimize-to-tray` with `0` on-screen windows passed).
 - Physical DP unplug/replug `D3cold -> D0` audio playback retest is pending, external HDR stays off, and system S3/S0ix sleep/wake stays off (`pmset sleep 0`).
 
 ## Credits and license
