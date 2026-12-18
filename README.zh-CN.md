@@ -44,11 +44,11 @@ sudo bash daemon/install.sh
 - **xegfx-displayd** 的闲置 `0-nit` 熄屏（`debug.xeintelfb_blank=1`）与输入唤醒已在实机验证（原 `301` 秒实测；现默认 `1200` 秒 / 20 分钟，支持 `xeoled_idle=<秒>` `boot-arg` 或 `/Library/XeGfx/desktop/oled-idle-sec` 覆盖）。
 - 外接屏 10-bit 与 VRR（`nvfb10bit=1 nvfbvrr=1`）：`LG ULTRAGEAR 2560x1440 @ 200 Hz` 实机日志确认 `NVRM-fb: 10-bit scanout on mode changes`，`iop_flip=1`。
 - RTX 5070 DP/HDMI 音频（`10de:22eb`）：搭配 **VoodooHDA 3.7.3** 与 **LegionHybrid 0.4.2** 已在线，热插拔 `nid=5` 从 95 字节 ELD 解析出 `LG ULTRAGEAR`，`nhdamsg off/on` 挂起恢复无报错。
-- 独显 `D3cold` 唤醒硬编解码（`mickys/nvenc`）：`vtprobe` 通过，`vtencfile` 实测 `avc1` 1390 fps、`hvc1` 1146 fps、`av01`（`org.nvenc.videoencoder.av1`）1243 fps。
+- 独显 `D3cold` 唤醒硬编解码（`mickys/nvenc`）：`vtprobe` 通过，`vtencfile` 实测 `avc1` 1390 fps、`hvc1` 1146 fps、`av01`（`org.nvenc.videoencoder.av1`）1243 fps；**OBS 33.0.3** 实机录制（`1280x720` @ 30 fps）通过 `org.nvenc.videoencoder.avc`（`1697.4 kbps`、`6.666 s`、200 帧、`1,556,087 B`）与 `org.nvenc.videoencoder.hevc`（`1432.9 kbps`、`6.900 s`、207 帧、`1,382,520 B`）出片验证，OBS 内置 `mac-videotoolbox` 仅暴露 H.264/HEVC（`av01` 由 `vtencfile` 验证）。
 
 ## 已知局限与待验证项
 
-- **patches/nvencvt_pci_class_rtd3.patch** 已在 `mickys/nvenc`（`2aabcab`）通过 `vtprobe`/`vtencfile` 验证，OBS 实际录制出片及窗口最小化阶梯隐藏尚未在最终版本复测。
+- 窗口最小化阶梯隐藏尚未在 **LegionHybrid 0.4.2** 复测。
 - 物理拔插外接 DP 经 `D3cold -> D0` 后的声音播放复测待完成；外接屏 HDR 关闭；整机 S3/S0ix 睡眠唤醒关闭（`pmset sleep 0`）。
 
 ## 署名与许可证
