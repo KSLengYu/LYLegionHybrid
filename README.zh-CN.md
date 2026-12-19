@@ -1,6 +1,8 @@
-# LegionHybrid
+# LYLegionHybrid
 
 [English](README.md)
+
+原仓库名 `LegionHybrid`；内核扩展文件名仍为 `LegionHybrid.kext`。
 
 面向 Lenovo Legion Pro 5（`16IAX10`，Arrow Lake-HX 核显 `8086:7D67` + RTX 5070 Laptop `10de:2D58`）的 macOS 26.7.3（`25G342`）BIOS Hybrid 双显 `RTD3`（`0 W`）、启停编排与显示守护仓库。
 
@@ -44,14 +46,14 @@ sudo bash daemon/install.sh
 - **xegfx-displayd** 的闲置 `0-nit` 熄屏（`debug.xeintelfb_blank=1`）与输入唤醒已在实机验证（原 `301` 秒实测；现默认 `1200` 秒 / 20 分钟，支持 `xeoled_idle=<秒>` `boot-arg` 或 `/Library/XeGfx/desktop/oled-idle-sec` 覆盖）。
 - 外接屏 10-bit 与 VRR（`nvfb10bit=1 nvfbvrr=1`）：`LG ULTRAGEAR 2560x1440 @ 200 Hz` 实机日志确认 `NVRM-fb: 10-bit scanout on mode changes`，`iop_flip=1`。
 - RTX 5070 DP 音频（HDMI 未测，`10de:22eb`）：搭配 **VoodooHDA 3.7.6**（[KSLengYu/VoodooHDA-Legion](https://github.com/KSLengYu/VoodooHDA-Legion)）与 `LegionHybrid 0.4.2` 已在线，`nid=5` 从 95 字节 ELD 解析出 `LG ULTRAGEAR`（`IOAudioStreamTerminalType = 1538` DisplayPort 图标 + 64 位软音量/静音），`nhdamsg off/on` 挂起恢复无报错且恢复后 `48000 Hz` 播放通过（`96,000` 帧 / `2.06 s`）；`D0` 与完整 `0 W D3cold -> D0`（静置 `60 s` 进 `off_count=1`、`0xe0004c40 -> 0x0`，插回 `519 ms` 唤醒 `on_count=1`、`0xe0004c41 -> 0x0`、`VoodooHDADevice::resume` 重读 95 字节 ELD `presence=1 ELD_VALID=1`）物理拔插 DP 线均通过，`LG ULTRAGEAR` 保持 `48000 Hz` 默认输出且播放正常。
-- 外接显示器原生亮度（[KSLengYu/LegionMonitorHID](https://github.com/KSLengYu/LegionMonitorHID)，**0.2.3**）：不依赖后台常驻软件，通过 VESA HID `0x82:0x10` 对接内核 I2C DDC `0x10`，实测 `LG ULTRAGEAR` 控制中心与系统设置滑块可用（`DisplayServicesSetBrightness(0.7469)` 将实体 DDC 从 `83/100` 调至 `62/100` 并恢复 `83/100`）；`D0` 及完整 `D3cold -> D0` 物理拔插 DP 线均可销毁并重建单个 HID 节点（读回 DDC `58/100`、`CanChangeBrightness = True`、`setReport` 均为 `attempt 1`），`corebrightnessd` 自动重连。
+- 外接显示器原生亮度（[KSLengYu/LYLegionMonitorHID](https://github.com/KSLengYu/LYLegionMonitorHID)，**0.2.3**）：不依赖后台常驻软件，通过 VESA HID `0x82:0x10` 对接内核 I2C DDC `0x10`，实测 `LG ULTRAGEAR` 控制中心与系统设置滑块可用（`DisplayServicesSetBrightness(0.7469)` 将实体 DDC 从 `83/100` 调至 `62/100` 并恢复 `83/100`）；`D0` 及完整 `D3cold -> D0` 物理拔插 DP 线均可销毁并重建单个 HID 节点（读回 DDC `58/100`、`CanChangeBrightness = True`、`setReport` 均为 `attempt 1`），`corebrightnessd` 自动重连。
 - **xegfx-desktop-on** 按 `1..7` 逐级步进 `debug.xegfx_stage`，每级最多重试 3 次（间隔 `1 s`），失败时输出 `debug.xegfx_results` 兜底偶发 stage `5 -> 6` 卡住。
 - **legion-dgpu** 改用带标签匹配（`lh_eval_val`、`cfg_val`、`lh_nv_present`）加最多 3 次重试读取 `debug.legionhybrid_log`，消除内核 `watch RP01` 同毫秒穿插日志引发的冷启动偶发 `ABORT: LDIS clear failed (LCTL=)`。
 - **LegionHybrid 0.4.2** 下的图形界面 Dock 交互式最小化动画与 `LegionZone 2.0.0` 界面均已实机通过。
 - 独显 `D3cold` 唤醒硬编解码（`mickys/nvenc`）：`vtprobe` 通过，`vtencfile` 实测 `avc1` 1390 fps、`hvc1` 1146 fps、`av01`（`org.nvenc.videoencoder.av1`）1243 fps；**OBS 33.0.3** 实机录制（`1280x720` @ 30 fps）通过 `org.nvenc.videoencoder.avc`（`1697.4 kbps`、`6.666 s`、200 帧、`1,556,087 B`）、`org.nvenc.videoencoder.hevc`（`1432.9 kbps`、`6.900 s`、207 帧、`1,382,520 B`）以及 `--minimize-to-tray` 零在屏窗口模式（`1478.6 kbps`、`8.020 s`、`1,642,516 B`）出片验证，OBS 内置 `mac-videotoolbox` 仅暴露 H.264/HEVC（`av01` 由 `vtencfile` 验证）。
 - 混合模式 ACPI S3 睡眠唤醒（`xeintelfbsleep=1`）：**LegionHybrid 0.4.2** 在 `WillSleep` 将独显从 `D3cold` 唤至 `D0`，在 `HasPoweredOn` 重屏蔽 `RP01` `slotctl`（`0x1029 -> 0x0000`）与共享 GSI 16（`disableInterrupt(0) -> 0x0`）、过滤 BIOS 醒后 `code=0x0` 通知、配合 `gPmGateWakeLogged` 同步 `gLastNvPmWaited` 避开 `NVRM 3.4.1` 单轮两次 `rtd3Heads()` 轮询，并改走固件 `RP01.MEJ0()` 下电（`EC0.GATY: 0x2 -> 0x0`）避免 EC 约 10 秒 SMBus 温感超时拉满风扇；`xegfx-displayd` 接入 `IORegisterForSystemPower` 并设 6 秒唤醒宽限期跳过 `count=0` 看门狗重启。三类实机场景全部通过（`WindowServer` PID `207` 存活、0 panic、0 GPU 超时）：插外屏双显 S3（内屏 `165 Hz` + 外屏 `200 Hz`）、拔外屏 `0 W D3cold` S3 -> 拔线唤醒 -> 静置 60 秒回 `0 W D3cold`（`GATY 0x2 -> 0x0`、`off_count=2`、`rtd3_state=3`、`rollbacks=0`、风扇安静、封装 `44 °C / 10 W`），以及拔外屏 S3 -> 睡眠期间插入外接 DP 线 -> 唤醒（`525 ms` `D3cold -> D0`、`on_count=3`、`2560x1440 @ 200 Hz` + `1920x1200 @ 165 Hz`、`nvaccel_iop_flip=1` `1646` 成功 / `0` 失败、`VoodooHDA` 95 字节 ELD `48000 Hz` 播放、`LegionMonitorHID` DDC 第 1 次成功）。
 - **LegionHybrid 0.4.3** 启动与息屏加固：过滤 `GZFD` `code=0xe3/0xe7`（切档全程 `hpd_seq=0`，消除每 10-14 s 误踢 `hotplugKick()`）；**legion-dgpu** 改在 `PON_` 前先只读检测 `nullmoth-nv-starts`，去掉 `DLLA=1` 与 `lh rescan` 之间的盲写 `nvram -d`；**autostart-boot.sh** 在 `xegfx-auto-pending` 已为 `0` 时跳过写入，并在 Windows 热重启出现非零 GGTT `scratch` 时延后 5 s 再拉起独显；**xegfx-displayd** 检测 `IODisplayWrangler` `CurrentPowerState < 2` 时跳过息屏期 `count=0` 看门狗自重启。
-- **LegionECMode 2.0.3**（[KSLengYu/LegionECMode-kext](https://github.com/KSLengYu/LegionECMode-kext)）EPP 中继：**xegfx-displayd** 在不改 `watchthelight` 的 [WTLLegionCpuPower](https://github.com/watchthelight-labs/WTLLegionCpuPower) 的前提下，将 `debug.legionec.target_epp` / `epp_seq`（兼容 `2.0.2` 解析 `debug.legionec.status`）转发到 `debug.legioncpu.epp`。实测安静 153、均衡 64、狂暴 32、超能 0，手动改 100 保持 3 s 未被回盖，`WTLLegionCpuPower` `passes 11 -> 18`、`miss 0`、`hpd_seq=0`。重启后确认 **2.0.3** 处于 `target_epp=153`、`epp_seq=1`、`wakes 1`。
+- **LegionECMode 2.0.3**（[KSLengYu/LYLegionECMode](https://github.com/KSLengYu/LYLegionECMode)）EPP 中继：**xegfx-displayd** 在不改 `watchthelight` 的 [WTLLegionCpuPower](https://github.com/watchthelight-labs/WTLLegionCpuPower) 的前提下，将 `debug.legionec.target_epp` / `epp_seq`（兼容 `2.0.2` 解析 `debug.legionec.status`）转发到 `debug.legioncpu.epp`。实测安静 153、均衡 64、狂暴 32、超能 0，手动改 100 保持 3 s 未被回盖，`WTLLegionCpuPower` `passes 11 -> 18`、`miss 0`、`hpd_seq=0`。重启后确认 **2.0.3** 处于 `target_epp=153`、`epp_seq=1`、`wakes 1`。
 
 ## 已知局限与待验证项
 
