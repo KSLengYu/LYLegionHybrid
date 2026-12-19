@@ -43,8 +43,8 @@ sudo bash daemon/install.sh
 - 基准与压测（`v0.5` 基线）：随航三屏拖动外屏 `198–199 FPS` / 内屏 `163.47 FPS`；Geekbench 7 Metal 核显 `12,075` / RTX 5070 `90,524`；`I-116` 45 秒负载 `23` 轮、`109 W` / `102 °C`，`0` 掉驱动。
 - **xegfx-displayd** 的闲置 `0-nit` 熄屏（`debug.xeintelfb_blank=1`）与输入唤醒已在实机验证（原 `301` 秒实测；现默认 `1200` 秒 / 20 分钟，支持 `xeoled_idle=<秒>` `boot-arg` 或 `/Library/XeGfx/desktop/oled-idle-sec` 覆盖）。
 - 外接屏 10-bit 与 VRR（`nvfb10bit=1 nvfbvrr=1`）：`LG ULTRAGEAR 2560x1440 @ 200 Hz` 实机日志确认 `NVRM-fb: 10-bit scanout on mode changes`，`iop_flip=1`。
-- RTX 5070 DP/HDMI 音频（`10de:22eb`）：搭配 **VoodooHDA 3.7.6**（[KSLengYu/VoodooHDA-Legion](https://github.com/KSLengYu/VoodooHDA-Legion)）与 **LegionHybrid 0.4.2** 已在线，`nid=5` 从 95 字节 ELD 解析出 `LG ULTRAGEAR`（`IOAudioStreamTerminalType = 1538` DisplayPort 图标 + 64 位软音量/静音），`nhdamsg off/on` 挂起恢复无报错且恢复后 `48000 Hz` 播放通过（`96,000` 帧 / `2.06 s`）；`D0` 下物理拔插 DP 线自动重读 `nid=5` ELD（`presence=1 ELD_VALID=1`），`LG ULTRAGEAR` 保持 `48000 Hz` 默认输出且播放正常。
-- 外接显示器原生亮度（[KSLengYu/LegionMonitorHID](https://github.com/KSLengYu/LegionMonitorHID)，**0.2.3**）：不依赖后台常驻软件，通过 VESA HID `0x82:0x10` 对接内核 I2C DDC `0x10`，实测 `LG ULTRAGEAR` 控制中心与系统设置滑块可用（`DisplayServicesSetBrightness(0.7469)` 将实体 DDC 从 `83/100` 调至 `62/100` 并恢复 `83/100`）；物理拔插 DP 线可干净销毁并重建 HID 节点，`corebrightnessd` 自动重连。
+- RTX 5070 DP/HDMI 音频（`10de:22eb`）：搭配 **VoodooHDA 3.7.6**（[KSLengYu/VoodooHDA-Legion](https://github.com/KSLengYu/VoodooHDA-Legion)）与 `LegionHybrid 0.4.2` 已在线，`nid=5` 从 95 字节 ELD 解析出 `LG ULTRAGEAR`（`IOAudioStreamTerminalType = 1538` DisplayPort 图标 + 64 位软音量/静音），`nhdamsg off/on` 挂起恢复无报错且恢复后 `48000 Hz` 播放通过（`96,000` 帧 / `2.06 s`）；`D0` 与完整 `0 W D3cold -> D0`（静置 `60 s` 进 `off_count=1`、`0xe0004c40 -> 0x0`，插回 `519 ms` 唤醒 `on_count=1`、`0xe0004c41 -> 0x0`、`VoodooHDADevice::resume` 重读 95 字节 ELD `presence=1 ELD_VALID=1`）物理拔插 DP 线均通过，`LG ULTRAGEAR` 保持 `48000 Hz` 默认输出且播放正常。
+- 外接显示器原生亮度（[KSLengYu/LegionMonitorHID](https://github.com/KSLengYu/LegionMonitorHID)，**0.2.3**）：不依赖后台常驻软件，通过 VESA HID `0x82:0x10` 对接内核 I2C DDC `0x10`，实测 `LG ULTRAGEAR` 控制中心与系统设置滑块可用（`DisplayServicesSetBrightness(0.7469)` 将实体 DDC 从 `83/100` 调至 `62/100` 并恢复 `83/100`）；`D0` 及完整 `D3cold -> D0` 物理拔插 DP 线均可销毁并重建单个 HID 节点（读回 DDC `58/100`、`CanChangeBrightness = True`、`setReport` 均为 `attempt 1`），`corebrightnessd` 自动重连。
 - **xegfx-desktop-on** 按 `1..7` 逐级步进 `debug.xegfx_stage`，每级最多重试 3 次（间隔 `1 s`），失败时输出 `debug.xegfx_results` 兜底偶发 stage `5 -> 6` 卡住。
 - **legion-dgpu** 改用带标签匹配（`lh_eval_val`、`cfg_val`、`lh_nv_present`）加最多 3 次重试读取 `debug.legionhybrid_log`，消除内核 `watch RP01` 同毫秒穿插日志引发的冷启动偶发 `ABORT: LDIS clear failed (LCTL=)`。
 - **LegionHybrid 0.4.2** 下的图形界面 Dock 交互式最小化动画与 `LegionZone 2.0.0` 界面均已实机通过。
@@ -54,7 +54,7 @@ sudo bash daemon/install.sh
 
 - 外接屏 HDR10（`nvfbhdr=1`）未开启：`NVRMFB 3.4.1` 已在 `IOFBTimingRange` 通告 PQ，但 `getPixelFormats` 仍仅提供 8-bit 且 `NVRMAGDC 3.4.1` 拒绝 15/16 项 `0x711` `IOPresentment` 管线能力查询（`last_refused = 1809`），`CoreDisplay` 保持 `force8BPC = YES`、`SupportsHDRMode = False`。
 - 外接 `200 Hz` RTX 5070 主屏上 Safari 退出 YouTube 全屏后，透明菜单栏左段（`x = 0..1946`）偶发残留深灰条，点桌面或触发该区域重绘即消失；关闭第三方刘海软件与临时切 `debug.nvaccel_iop_flip=0` 仍复现，内屏 Intel `XeGfx` 最多闪一下即自动清除。
-- 物理拔插外接 DP 经完整 `D3cold -> D0`（静置进入 RTD3 后插回）的音频播放未单独复测；整机 S3/S0ix 睡眠唤醒关闭（`pmset sleep 0`）。
+- 混合模式整机 S3 睡眠唤醒关闭（`pmset sleep 0`；BIOS 已暴露 `ACPI: sleep states S3 S4 S5`，但混合模式唤醒尚需补齐 `XeGfx`、`WTLWireless` 与 `LegionHybrid` 电源管理接入）。
 
 ## 署名与许可证
 
