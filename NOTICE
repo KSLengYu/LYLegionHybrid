@@ -9,16 +9,21 @@ Attribution & Scope Notes
 1. kext/ (com.kslengyu.LegionHybrid):
    Originally derived from watchthelight's WTLHybridGfx work
    (watchthelight-labs/WTLHybridGfx, BSD 2-Clause), extended by KSLengYu
-   to 0.4.0 with EC REJF(2) checks, RP01 LDIS pre-clear, 2.0s DLLA
-   rollback protection, an IOACPIPlatformDevice RTD3 (nvrtd3=1) bridge,
-   and runtime NVRM g_ops.rtd3Heads + NVAccel::getClientIterator() +
-   nv_xnu_pm_enter PM-gate hooks (supporting NullMoth 3.4.1 and 3.0) for
-   hot-unplug back to D3cold without restarting WindowServer or deadlocking
-   IOSurface eviction.
+   to 0.4.3 with EC REJF(2) checks, RP01 LDIS pre-clear, 2.0s DLLA
+   rollback protection, an IOACPIPlatformDevice RTD3 (nvrtd3=1) bridge
+   via RP01.MEJ0(), GZFD 0xe3/0xe7 notify filtering, S3 sleep/wake hooks
+   (registerPrioritySleepWakeInterest), NHDA@0,1 PCI/MSI/PCIe save/restore
+   and RTD3 notifications (0xe0004c40/0xe0004c41), and runtime NVRM
+   g_ops.rtd3Heads + NVAccel::getClientIterator() + nv_xnu_pm_enter
+   PM-gate hooks (supporting NullMoth 3.4.1 and 3.0) for hot-unplug back
+   to D3cold without restarting WindowServer or deadlocking IOSurface
+   eviction.
 
 2. daemon/:
    Dual-display daemon, clamshell/0-nit OLED idle blanking, boot
-   convergence, D3cold pre-shutdown wake, and legion-dgpu helpers by KSLengYu.
+   convergence, D3cold pre-shutdown wake, display-sleep watchdog guard
+   (IODisplayWrangler), LegionECMode EPP relay, and legion-dgpu helpers
+   by KSLengYu.
 
 3. patches/hybrid_plugin_wip.patch:
    Unified diff against WTLIntelGfx plugin/ files (NVMTLDevice.m,
