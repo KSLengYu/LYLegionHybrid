@@ -46,7 +46,7 @@ static void lhRegister(); static void lhUnregister();
 static void lhTryInstallRtd3Hook();
 static void lhUninstallRtd3Hook();
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(com.kslengyu.LegionHybrid, "0.4.2", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.kslengyu.LegionHybrid, "0.4.3", _start, _stop) }
 
 static char gLog[16384]; static size_t gLogLen;
 static IOLock *gLock; static IOLock *gRtd3Lock; static IOLock *gLogLock;
@@ -396,6 +396,9 @@ static IOReturn lhAcpiNotifyHandler(void *, void *, UInt32 messageType, IOServic
         const char *pname = (provider && provider->getName()) ? provider->getName() : "?";
         if (code == 0x0u) {
             lhLog("ACPI bus-check notify on %s: code=0x0 ignored (rtd3_state=D%d)", pname, gRtd3State);
+            return kIOReturnSuccess;
+        }
+        if (strcmp(pname, "GZFD") == 0 && (code == 0xe3u || code == 0xe7u)) {
             return kIOReturnSuccess;
         }
         gRtd3HpdSeq++;

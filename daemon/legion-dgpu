@@ -148,6 +148,13 @@ cmd_on() {
     local lsts; lsts=$(cfg_val 0x52 2)
     [ -n "$lsts" ] && [ $(( lsts & 0x2000 )) -eq 0 ] || { echo "ABORT: DLLA already set (LSTS=$lsts)" | tee -a "$LOG"; exit 5; }
 
+    if nvram 7C436110-AB2A-4BBB-A880-FE41995C9F82:nullmoth-nv-starts >/dev/null 2>&1; then
+        nvram -d 7C436110-AB2A-4BBB-A880-FE41995C9F82:nullmoth-nv-starts 2>/dev/null || true
+    fi
+    if nvram nullmoth-nv-starts >/dev/null 2>&1; then
+        nvram -d nullmoth-nv-starts 2>/dev/null || true
+    fi
+
     local saved_hwp="" saved_hwpcheck="" paused_cpupower=0
     restore_cpupower() {
         [ "$paused_cpupower" -eq 1 ] || return 0
@@ -195,8 +202,6 @@ cmd_on() {
         sysctl -w debug.nvaccel_xeflip=0 >/dev/null 2>&1 || true
         sleep 0.05
     fi
-    nvram -d 7C436110-AB2A-4BBB-A880-FE41995C9F82:nullmoth-nv-starts 2>/dev/null || true
-    nvram -d nullmoth-nv-starts 2>/dev/null || true
     lh rescan
     local rc=7
     for i in $(seq 1 80); do

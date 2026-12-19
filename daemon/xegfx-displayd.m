@@ -70,6 +70,10 @@ static CFAbsoluteTime g_last_topo_change = 0.0;
 static CFAbsoluteTime g_virtual_left_at = 0.0;
 static bool g_pending_avc_cleanup = false;
 static int g_last_hpd_seq = -1;
+static int g_last_ec_epp_seq = -1;
+static int g_last_ec_fb_mode = -1;
+static int g_last_ec_fb_ac = -1;
+static int g_last_ec_fb_wakes = -1;
 static io_connect_t g_rtd3_wake_conn = IO_OBJECT_NULL;
 static CFAbsoluteTime g_rtd3_wake_started = 0.0;
 static CFAbsoluteTime g_rtd3_wake_until = 0.0;
@@ -569,12 +573,36 @@ static void apply_display_mode_specs(NSArray<NSString *> *specs) {
     system(cmd.UTF8String);
 }
 
+static bool is_display_wrangler_asleep(void) {
+    io_service_t wrangler = IOServiceGetMatchingService(kIOMainPortDefault,
+                                                        IOServiceMatching("IODisplayWrangler"));
+    if (!wrangler) return false;
+    bool asleep = false;
+    CFTypeRef pmRef = IORegistryEntryCreateCFProperty(wrangler, CFSTR("IOPowerManagement"),
+                                                      kCFAllocatorDefault, 0);
+    if (pmRef) {
+        if (CFGetTypeID(pmRef) == CFDictionaryGetTypeID()) {
+            CFTypeRef curRef = CFDictionaryGetValue((CFDictionaryRef)pmRef, CFSTR("CurrentPowerState"));
+            if (curRef && CFGetTypeID(curRef) == CFNumberGetTypeID()) {
+                int state = 4;
+                if (CFNumberGetValue((CFNumberRef)curRef, kCFNumberIntType, &state)) {
+                    asleep = (state < 2);
+                }
+            }
+        }
+        CFRelease(pmRef);
+    }
+    IOObjectRelease(wrangler);
+    return asleep;
+}
+
 static void check_display_modes(bool fromCallback) {
     CGDirectDisplayID ids[12];
     uint32_t count = 0;
     CGError listErr = CGGetActiveDisplayList(12, ids, &count);
     if (listErr != kCGErrorSuccess || count == 0) {
-        if (g_system_sleeping || CFAbsoluteTimeGetCurrent() < g_sleep_wake_grace_until) {
+        if (g_system_sleeping || CFAbsoluteTimeGetCurrent() < g_sleep_wake_grace_until ||
+            (listErr == kCGErrorSuccess && count == 0 && is_display_wrangler_asleep())) {
             g_cg_fail_streak = 0;
             return;
         }
@@ -927,9 +955,71 @@ static void ensure_late_nvaccel_pipe_armed(void) {
          sys_get_int("debug.nvrmfb_agdc", 0), sys_get_int("debug.nvaccel_iop", 0));
 }
 
+static int compute_ec_epp(int mode, int ac) {
+    if (!ac) {
+        if (mode == 1) return 184;
+        if (mode == 3) return 84;
+        return 128;
+    }
+    switch (mode) {
+        case 1: return 153;
+        case 2: return 64;
+        case 3: return 32;
+        case 0xE0: return 0;
+        case 0xFF: return 32;
+        default: return 64;
+    }
+}
+
+static void sync_legionec_epp(long bootAge) {
+    if (bootAge < 35) return;
+    if (sys_get_int("debug.legionec.epp", 0) != 1) return;
+
+    int eppSeq = sys_get_int("debug.legionec.epp_seq", -1);
+    if (eppSeq >= 0) {
+        if (eppSeq == g_last_ec_epp_seq) return;
+        int wantEpp = sys_get_int("debug.legionec.target_epp", -1);
+        if (wantEpp < 0 || wantEpp > 255) return;
+        int curEpp = sys_get_int("debug.legioncpu.epp", -1);
+        if (curEpp < 0) return;
+        if (curEpp != wantEpp && sys_set_int("debug.legioncpu.epp", wantEpp)) {
+            dlog("ec-epp: synced debug.legioncpu.epp %d -> %d (seq=%d)", curEpp, wantEpp, eppSeq);
+        }
+        g_last_ec_epp_seq = eppSeq;
+        return;
+    }
+
+    char sbuf[512];
+    size_t sz = sizeof(sbuf) - 1;
+    if (sysctlbyname("debug.legionec.status", sbuf, &sz, NULL, 0) != 0 || sz == 0) return;
+    sbuf[sz] = '\0';
+
+    unsigned int modeU = 0;
+    int ac = -1, wakes = -1;
+    if (sscanf(sbuf, "mode 0x%x", &modeU) != 1) return;
+    const char *pAc = strstr(sbuf, ", ac ");
+    if (!pAc || sscanf(pAc, ", ac %d", &ac) != 1) return;
+    const char *pWakes = strstr(sbuf, ", wakes ");
+    if (!pWakes || sscanf(pWakes, ", wakes %d", &wakes) != 1) return;
+
+    int mode = (int)modeU;
+    if (mode == g_last_ec_fb_mode && ac == g_last_ec_fb_ac && wakes == g_last_ec_fb_wakes) return;
+
+    int wantEpp = compute_ec_epp(mode, ac);
+    int curEpp = sys_get_int("debug.legioncpu.epp", -1);
+    if (curEpp < 0) return;
+    if (curEpp != wantEpp && sys_set_int("debug.legioncpu.epp", wantEpp)) {
+        dlog("ec-epp: synced debug.legioncpu.epp %d -> %d (mode=0x%x ac=%d)", curEpp, wantEpp, mode, ac);
+    }
+    g_last_ec_fb_mode = mode;
+    g_last_ec_fb_ac = ac;
+    g_last_ec_fb_wakes = wakes;
+}
+
 static void check_hotplug_and_oled(void) {
     const bool extNow = nv_has_external_display();
     const long age = boot_age_sec();
+    sync_legionec_epp(age);
 
     /* 0. D3cold 0W ACPI GPE (_E02 HDMI / _E03 USB-C DP -> Notify PXSX 0x81) auto-wake */
     const int hpdSeq = sys_get_int("debug.legionhybrid_hpd_seq", -1);

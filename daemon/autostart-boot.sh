@@ -19,6 +19,14 @@ cpupower_safe_bind() {
   return 1
 }
 
+clear_auto_pending() {
+  local cur
+  cur=$(nvram xegfx-auto-pending 2>/dev/null | cut -f2 || true)
+  if [ -n "$cur" ] && [ "$cur" != "0" ]; then
+    nvram xegfx-auto-pending=0 2>/dev/null || true
+  fi
+}
+
 parse_etime_sec() {
   local raw="${1// /}"
   local days=0 rest="$raw"
@@ -139,7 +147,7 @@ ws_poll=""
 ws_after=""
 if [ "$early_ok" = "1" ]; then
   sysctl -w debug.xegfx_auto_confirm=1 > /dev/null 2>&1 || true
-  nvram xegfx-auto-pending=0 2>/dev/null || true
+  clear_auto_pending
   ws_poll=$(pgrep -x WindowServer | head -1 || true)
   if [ "${frames:-0}" -lt 5 ]; then
     sleep 0.3
@@ -187,7 +195,7 @@ else
   nvram xegfx-auto-pending=1 2>/dev/null || true
   log "boot_age=${boot_age}s cu=${cu:-none} ws=${ws_stable} starting /usr/local/bin/xegfx-desktop-on"
   if ! XEGFX_RUNS_DIR="$RUNS_DIR" /usr/local/bin/xegfx-desktop-on > /dev/null 2>&1; then
-    nvram xegfx-auto-pending=0 2>/dev/null || true
+    clear_auto_pending
     log "xegfx-desktop-on exited non-zero; left autostart enabled for next boot"
     exit 0
   fi
@@ -209,7 +217,7 @@ fi
 if [ "${frames:-0}" -gt 0 ] && [ -n "$latest_run" ] && [ -n "$ws_after" ] && [ "$ws_after" = "$ws_poll" ] && \
    { [ "$latest_run" = "kernel-boot" ] || ! grep -q "CRASH LOOP" "$latest_run/guard.log" 2>/dev/null; }; then
   sysctl -w debug.xegfx_auto_confirm=1 > /dev/null 2>&1 || true
-  nvram xegfx-auto-pending=0 2>/dev/null || true
+  clear_auto_pending
   log "confirmed: $frames frames on panel (run $(basename "$latest_run"), boot_age=$(boot_age_sec)s)"
   case " $(sysctl -n kern.bootargs 2>/dev/null || true) " in
     *" -xegfxnoflip "*) log "flip: boot-arg -xegfxnoflip, left off" ;;
@@ -273,6 +281,17 @@ if [ "${frames:-0}" -gt 0 ] && [ -n "$latest_run" ] && [ -n "$ws_after" ] && [ "
       target_age=20
       [ "${boot_age:-0}" -ge 50 ] && target_age=85
     fi
+    ggtt_now="${g:-$(sysctl -n debug.nvaccel_xeflip_ggtt 2>/dev/null || echo "")}"
+    warm_scratch=0
+    case "$ggtt_now" in
+      *"; scratch 0;"*|"") ;;
+      *"; scratch "*) warm_scratch=1 ;;
+    esac
+    if [ "$warm_scratch" = "1" ]; then
+      min_warm=$(( ${boot_age:-0} + 5 ))
+      [ "$min_warm" -gt "$target_age" ] && target_age="$min_warm"
+      log "hybrid: non-zero GGTT scratch (warm reboot); deferring legion-dgpu on to boot_age=${target_age}s"
+    fi
     while [ "$(boot_age_sec)" -lt "$target_age" ]; do
       sleep 1
     done
@@ -317,7 +336,7 @@ if [ "${frames:-0}" -gt 0 ] && [ -n "$latest_run" ] && [ -n "$ws_after" ] && [ "
     fi
   fi
 else
-  nvram xegfx-auto-pending=0 2>/dev/null || true
+  clear_auto_pending
   off "unconfirmed after 30s+5s (frames=${frames:-0}, ws=${ws_poll:-none}->${ws_after:-none}, run=${latest_run:-none})"
 fi
 sync

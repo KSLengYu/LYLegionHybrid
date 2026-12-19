@@ -8,7 +8,7 @@
 
 ## 仓库结构
 
-- `kext/`（`com.kslengyu.LegionHybrid`，**0.4.2**）：`EC REJF(2)` / `RP01` `LDIS` 预检、`PON_`/`L23D` 上电及 2.0 秒 `DLLA` 回滚、`RP01.MEJ0()` 下电（`EC0.GATY=0` + `DL23` + `POFF`）、S3 `registerPrioritySleepWakeInterest` 睡前唤醒与醒后 `RP01` 中断重屏蔽、PCI 重枚举、运行时 AuxKC `__TEXT,__text` 掩码特征扫描定位 `NVRM`/`NVRMFB` 函数（`scantest` `7/7`，3 ms）、`NVAccel::getClientIterator()` 哑客户端过滤、`nv_xnu_pm_enter` 门控唤醒，以及 `NHDA@0,1`（`10de:22eb`）64 dword PCI/MSI/PCIe 保存恢复与 `IOService::message()` RTD3 通知（`0xe0004c40` / `0xe0004c41`，支持 `nhdamsg off|on`）。
+- `kext/`（`com.kslengyu.LegionHybrid`，**0.4.3**）：`EC REJF(2)` / `RP01` `LDIS` 预检、`PON_`/`L23D` 上电及 2.0 秒 `DLLA` 回滚、`RP01.MEJ0()` 下电（`EC0.GATY=0` + `DL23` + `POFF`）、`GZFD` `0xe3`/`0xe7` 通知过滤、S3 `registerPrioritySleepWakeInterest` 睡前唤醒与醒后 `RP01` 中断重屏蔽、PCI 重枚举、运行时 AuxKC `__TEXT,__text` 掩码特征扫描定位 `NVRM`/`NVRMFB` 函数（`scantest` `7/7`，3 ms）、`NVAccel::getClientIterator()` 哑客户端过滤、`nv_xnu_pm_enter` 门控唤醒，以及 `NHDA@0,1`（`10de:22eb`）64 dword PCI/MSI/PCIe 保存恢复与 `IOService::message()` RTD3 通知（`0xe0004c40` / `0xe0004c41`，支持 `nhdamsg off|on`）。
 - `daemon/`（`com.kslengyu.legionhybrid.*`）：**xegfx-displayd.m**、**legion-dgpu**、**xegfx-desktop-on**、**autostart-boot.sh**、**shutdown-quiesce.sh**、LaunchDaemon plist，以及 **install.sh** / **uninstall.sh**。
 - `patches/`：**nullmoth_341_hybrid_plugin.patch**（面向 NullMoth **v3.4.1** `plugin/` 的双显/RTD3/热插拔/`NVMTL_GPU` 分流补丁）、**hybrid_plugin_wip.patch**（`WTLIntelGfx` `plugin/` 补丁）与 **nvencvt_pci_class_rtd3.patch**（`mickys/nvenc` 的 PCI `class-code` 过滤与 `rm_open()` 唤醒补丁）。
 
@@ -50,6 +50,8 @@ sudo bash daemon/install.sh
 - **LegionHybrid 0.4.2** 下的图形界面 Dock 交互式最小化动画与 `LegionZone 2.0.0` 界面均已实机通过。
 - 独显 `D3cold` 唤醒硬编解码（`mickys/nvenc`）：`vtprobe` 通过，`vtencfile` 实测 `avc1` 1390 fps、`hvc1` 1146 fps、`av01`（`org.nvenc.videoencoder.av1`）1243 fps；**OBS 33.0.3** 实机录制（`1280x720` @ 30 fps）通过 `org.nvenc.videoencoder.avc`（`1697.4 kbps`、`6.666 s`、200 帧、`1,556,087 B`）、`org.nvenc.videoencoder.hevc`（`1432.9 kbps`、`6.900 s`、207 帧、`1,382,520 B`）以及 `--minimize-to-tray` 零在屏窗口模式（`1478.6 kbps`、`8.020 s`、`1,642,516 B`）出片验证，OBS 内置 `mac-videotoolbox` 仅暴露 H.264/HEVC（`av01` 由 `vtencfile` 验证）。
 - 混合模式 ACPI S3 睡眠唤醒（`xeintelfbsleep=1`）：**LegionHybrid 0.4.2** 在 `WillSleep` 将独显从 `D3cold` 唤至 `D0`，在 `HasPoweredOn` 重屏蔽 `RP01` `slotctl`（`0x1029 -> 0x0000`）与共享 GSI 16（`disableInterrupt(0) -> 0x0`）、过滤 BIOS 醒后 `code=0x0` 通知、配合 `gPmGateWakeLogged` 同步 `gLastNvPmWaited` 避开 `NVRM 3.4.1` 单轮两次 `rtd3Heads()` 轮询，并改走固件 `RP01.MEJ0()` 下电（`EC0.GATY: 0x2 -> 0x0`）避免 EC 约 10 秒 SMBus 温感超时拉满风扇；`xegfx-displayd` 接入 `IORegisterForSystemPower` 并设 6 秒唤醒宽限期跳过 `count=0` 看门狗重启。三类实机场景全部通过（`WindowServer` PID `207` 存活、0 panic、0 GPU 超时）：插外屏双显 S3（内屏 `165 Hz` + 外屏 `200 Hz`）、拔外屏 `0 W D3cold` S3 -> 拔线唤醒 -> 静置 60 秒回 `0 W D3cold`（`GATY 0x2 -> 0x0`、`off_count=2`、`rtd3_state=3`、`rollbacks=0`、风扇安静、封装 `44 °C / 10 W`），以及拔外屏 S3 -> 睡眠期间插入外接 DP 线 -> 唤醒（`525 ms` `D3cold -> D0`、`on_count=3`、`2560x1440 @ 200 Hz` + `1920x1200 @ 165 Hz`、`nvaccel_iop_flip=1` `1646` 成功 / `0` 失败、`VoodooHDA` 95 字节 ELD `48000 Hz` 播放、`LegionMonitorHID` DDC 第 1 次成功）。
+- **LegionHybrid 0.4.3** 启动与息屏加固：过滤 `GZFD` `code=0xe3/0xe7`（切档全程 `hpd_seq=0`，消除每 10-14 s 误踢 `hotplugKick()`）；**legion-dgpu** 改在 `PON_` 前先只读检测 `nullmoth-nv-starts`，去掉 `DLLA=1` 与 `lh rescan` 之间的盲写 `nvram -d`；**autostart-boot.sh** 在 `xegfx-auto-pending` 已为 `0` 时跳过写入，并在 Windows 热重启出现非零 GGTT `scratch` 时延后 5 s 再拉起独显；**xegfx-displayd** 检测 `IODisplayWrangler` `CurrentPowerState < 2` 时跳过息屏期 `count=0` 看门狗自重启。
+- **LegionECMode 2.0.3**（[KSLengYu/LegionECMode-kext](https://github.com/KSLengYu/LegionECMode-kext)）EPP 中继：**xegfx-displayd** 在不改 `WTLLegionCpuPower` 的前提下，将 `debug.legionec.target_epp` / `epp_seq`（兼容 `2.0.2` 解析 `debug.legionec.status`）转发到 `debug.legioncpu.epp`。实测安静 153、均衡 64、狂暴 32、超能 0，手动改 100 保持 3 s 未被回盖，`WTLLegionCpuPower` `passes 11 -> 18`、`miss 0`、`hpd_seq=0`。
 
 ## 已知局限与待验证项
 
@@ -61,6 +63,6 @@ sudo bash daemon/install.sh
 
 - `watchthelight`（[watchthelight-labs/WTLHybridGfx](https://github.com/watchthelight-labs/WTLHybridGfx)）：原 `LegionHybrid` ACPI/PCI 基础实现（`BSD-2-Clause`）。
 - `mickys`（`mickys/nvenc`）：**patches/nvencvt_pci_class_rtd3.patch** 所修编码/解码器上游仓库（`MIT`）。
-- `KSLengYu`：**LegionHybrid 0.4.2** 安全护栏与 RTD3 Hook、**xegfx-displayd**、开关机守护及 **legion-dgpu**。
+- `KSLengYu`：**LegionHybrid 0.4.3** 安全护栏与 RTD3 Hook、**xegfx-displayd**、开关机守护及 **legion-dgpu**。
 
 本仓库代码按 `BSD-2-Clause` 授权（见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)）。将 **patches/nullmoth_341_hybrid_plugin.patch** 或 **patches/hybrid_plugin_wip.patch** 合入 `plugin/` 后的插件源码与产物仍受 `PolyForm-Noncommercial-1.0.0` 约束。
