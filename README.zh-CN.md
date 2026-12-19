@@ -8,7 +8,7 @@
 
 ## 仓库结构
 
-- `kext/`（`com.kslengyu.LegionHybrid`，**0.4.2**）：`EC REJF(2)` / `RP01` `LDIS` 预检、`PON_`/`L23D` 上电及 2.0 秒 `DLLA` 回滚、PCI 重枚举、运行时 AuxKC `__TEXT,__text` 掩码特征扫描定位 `NVRM`/`NVRMFB` 函数（`scantest` `7/7`，3 ms）、`NVAccel::getClientIterator()` 哑客户端过滤、`nv_xnu_pm_enter` 门控唤醒，以及 `NHDA@0,1`（`10de:22eb`）64 dword PCI/MSI/PCIe 保存恢复与 `IOService::message()` RTD3 挂起恢复通知（`0xe0004c40` / `0xe0004c41`，支持 `nhdamsg off|on`）。
+- `kext/`（`com.kslengyu.LegionHybrid`，**0.4.2**）：`EC REJF(2)` / `RP01` `LDIS` 预检、`PON_`/`L23D` 上电及 2.0 秒 `DLLA` 回滚、`RP01.MEJ0()` 下电（`EC0.GATY=0` + `DL23` + `POFF`）、S3 `registerPrioritySleepWakeInterest` 睡前唤醒与醒后 `RP01` 中断重屏蔽、PCI 重枚举、运行时 AuxKC `__TEXT,__text` 掩码特征扫描定位 `NVRM`/`NVRMFB` 函数（`scantest` `7/7`，3 ms）、`NVAccel::getClientIterator()` 哑客户端过滤、`nv_xnu_pm_enter` 门控唤醒，以及 `NHDA@0,1`（`10de:22eb`）64 dword PCI/MSI/PCIe 保存恢复与 `IOService::message()` RTD3 通知（`0xe0004c40` / `0xe0004c41`，支持 `nhdamsg off|on`）。
 - `daemon/`（`com.kslengyu.legionhybrid.*`）：**xegfx-displayd.m**、**legion-dgpu**、**xegfx-desktop-on**、**autostart-boot.sh**、**shutdown-quiesce.sh**、LaunchDaemon plist，以及 **install.sh** / **uninstall.sh**。
 - `patches/`：**nullmoth_341_hybrid_plugin.patch**（面向 NullMoth **v3.4.1** `plugin/` 的双显/RTD3/热插拔/`NVMTL_GPU` 分流补丁）、**hybrid_plugin_wip.patch**（`WTLIntelGfx` `plugin/` 补丁）与 **nvencvt_pci_class_rtd3.patch**（`mickys/nvenc` 的 PCI `class-code` 过滤与 `rm_open()` 唤醒补丁）。
 
@@ -49,12 +49,13 @@ sudo bash daemon/install.sh
 - **legion-dgpu** 改用带标签匹配（`lh_eval_val`、`cfg_val`、`lh_nv_present`）加最多 3 次重试读取 `debug.legionhybrid_log`，消除内核 `watch RP01` 同毫秒穿插日志引发的冷启动偶发 `ABORT: LDIS clear failed (LCTL=)`。
 - **LegionHybrid 0.4.2** 下的图形界面 Dock 交互式最小化动画与 `LegionZone 2.0.0` 界面均已实机通过。
 - 独显 `D3cold` 唤醒硬编解码（`mickys/nvenc`）：`vtprobe` 通过，`vtencfile` 实测 `avc1` 1390 fps、`hvc1` 1146 fps、`av01`（`org.nvenc.videoencoder.av1`）1243 fps；**OBS 33.0.3** 实机录制（`1280x720` @ 30 fps）通过 `org.nvenc.videoencoder.avc`（`1697.4 kbps`、`6.666 s`、200 帧、`1,556,087 B`）、`org.nvenc.videoencoder.hevc`（`1432.9 kbps`、`6.900 s`、207 帧、`1,382,520 B`）以及 `--minimize-to-tray` 零在屏窗口模式（`1478.6 kbps`、`8.020 s`、`1,642,516 B`）出片验证，OBS 内置 `mac-videotoolbox` 仅暴露 H.264/HEVC（`av01` 由 `vtencfile` 验证）。
+- 混合模式 ACPI S3 睡眠唤醒（`xeintelfbsleep=1`）：**LegionHybrid 0.4.2** 在 `WillSleep` 将独显从 `D3cold` 唤至 `D0`，在 `HasPoweredOn` 重屏蔽 `RP01` `slotctl`（`0x1029 -> 0x0000`）与共享 GSI 16（`disableInterrupt(0) -> 0x0`）、过滤 BIOS 醒后 `code=0x0` 通知、配合 `gPmGateWakeLogged` 同步 `gLastNvPmWaited` 避开 `NVRM 3.4.1` 单轮两次 `rtd3Heads()` 轮询，并改走固件 `RP01.MEJ0()` 下电（`EC0.GATY: 0x2 -> 0x0`）避免 EC 约 10 秒 SMBus 温感超时拉满风扇；`xegfx-displayd` 接入 `IORegisterForSystemPower` 并设 6 秒唤醒宽限期跳过 `count=0` 看门狗重启。三类实机场景全部通过（`WindowServer` PID `207` 存活、0 panic、0 GPU 超时）：插外屏双显 S3（内屏 `165 Hz` + 外屏 `200 Hz`）、拔外屏 `0 W D3cold` S3 -> 拔线唤醒 -> 静置 60 秒回 `0 W D3cold`（`GATY 0x2 -> 0x0`、`off_count=2`、`rtd3_state=3`、`rollbacks=0`、风扇安静、封装 `44 °C / 10 W`），以及拔外屏 S3 -> 睡眠期间插入外接 DP 线 -> 唤醒（`525 ms` `D3cold -> D0`、`on_count=3`、`2560x1440 @ 200 Hz` + `1920x1200 @ 165 Hz`、`nvaccel_iop_flip=1` `1646` 成功 / `0` 失败、`VoodooHDA` 95 字节 ELD `48000 Hz` 播放、`LegionMonitorHID` DDC 第 1 次成功）。
 
 ## 已知局限与待验证项
 
 - 外接屏 HDR10（`nvfbhdr=1`）未开启：`NVRMFB 3.4.1` 已在 `IOFBTimingRange` 通告 PQ，但 `getPixelFormats` 仍仅提供 8-bit 且 `NVRMAGDC 3.4.1` 拒绝 15/16 项 `0x711` `IOPresentment` 管线能力查询（`last_refused = 1809`），`CoreDisplay` 保持 `force8BPC = YES`、`SupportsHDRMode = False`。
 - 外接 `200 Hz` RTX 5070 主屏上 Safari 退出 YouTube 全屏后，透明菜单栏左段（`x = 0..1946`）偶发残留深灰条，点桌面或触发该区域重绘即消失；关闭第三方刘海软件与临时切 `debug.nvaccel_iop_flip=0` 仍复现，内屏 Intel `XeGfx` 最多闪一下即自动清除。
-- 混合模式整机 S3 睡眠唤醒关闭（`pmset sleep 0`；BIOS 已暴露 `ACPI: sleep states S3 S4 S5`，但混合模式唤醒尚需补齐 `XeGfx`、`WTLWireless` 与 `LegionHybrid` 电源管理接入）。
+- 仅支持 ACPI S3 睡眠唤醒（需 `xeintelfbsleep=1`）；不支持 S0ix 待机。
 
 ## 署名与许可证
 

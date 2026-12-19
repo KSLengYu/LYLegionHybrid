@@ -12,6 +12,7 @@
 #include <IOKit/IOMessage.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IONotifier.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <IOKit/acpi/IOACPITypes.h>
 #include <IOKit/pci/IOPCIDevice.h>
@@ -284,6 +285,7 @@ static int gNvrmHeadsHooked = 0;
 static const volatile uint8_t *gNvPmClosedPtr = nullptr;
 static const volatile int64_t *gNvPmWaitedPtr = nullptr;
 static int64_t gLastNvPmWaited = 0;
+static int64_t gPmGateWakeLogged = -1;
 static IONotifier *gAcpiNotifiers[4] = {};
 static bool gNotifiersInstalled = false;
 static IONotifier *gNvFbPublishNotifier = nullptr;
@@ -293,6 +295,8 @@ static thread_call_t gFbArmCall = nullptr;
 static int gFbProbeLeft = 0;
 static int gFbArmRetries = 0;
 static volatile bool gNeedsWakeReflip = false;
+static IONotifier *gSleepWakeNote = nullptr;
+static volatile bool gWakeForSleep = false;
 static uint32_t gNhdaStdSaved[64] = {};
 static uint8_t  gNhdaMsiOff = 0;
 static uint8_t  gNhdaPcieOff = 0;
@@ -389,8 +393,12 @@ static IOReturn lhAcpiNotifyHandler(void *, void *, UInt32 messageType, IOServic
 {
     if (messageType == kIOACPIMessageDeviceNotification) {
         uint32_t code = messageArgument ? *(const uint32_t *)messageArgument : 0;
-        gRtd3HpdSeq++;
         const char *pname = (provider && provider->getName()) ? provider->getName() : "?";
+        if (code == 0x0u) {
+            lhLog("ACPI bus-check notify on %s: code=0x0 ignored (rtd3_state=D%d)", pname, gRtd3State);
+            return kIOReturnSuccess;
+        }
+        gRtd3HpdSeq++;
         lhLog("ACPI notify on %s: code=0x%x (rtd3_state=D%d hpd_seq=%d)", pname, code, gRtd3State, gRtd3HpdSeq);
         IOLog("LegionHybrid: ACPI notify on %s code=0x%x (rtd3_state=D%d hpd_seq=%d)\n",
               pname, code, gRtd3State, gRtd3HpdSeq);
@@ -1094,6 +1102,7 @@ static void fbArmFire(thread_call_param_t, thread_call_param_t)
             if (gNvFbSeen && (gNeedsWakeReflip || !nvFbOpenedByWindowServer())) {
                 lhLog("fbprobe: no active DDC display after retries (pub=0x%x)", pub);
             }
+            gNeedsWakeReflip = false;
             gFbArmRetries = 0;
         }
         return;
@@ -1467,12 +1476,20 @@ static IOReturn lhRtd3PowerOff()
     evalLog(kRP01A, "_DSW", dswArgs, 3);
     for (int i = 0; i < 3; i++) OSSafeReleaseNULL(dswArgs[i]);
 
-    evalLog(kRP01A, "DL23", nullptr, 0);
-    IOSleep(10);
-    IOReturn rOff = evalLog(kRP01A, "POFF", nullptr, 0);
-    setLdis(true);
+    evalLog(kEC0, "GATY", nullptr, 0);
+    // Run firmware RP01.MEJ0() (acquires EC0.LFCM, clears EC0.GATY=0 so EC stops polling dGPU temp over SMBus,
+    // saves LREN->LTRE, then runs DL23 + POFF). Fall back to DL23 + POFF if MEJ0 is unavailable.
+    IOReturn rOff = evalLog(kRP01A, "MEJ0", nullptr, 0);
     if (rOff != kIOReturnSuccess) {
-        lhLog("RTD3 _OFF: POFF returned 0x%x", (unsigned)rOff);
+        lhLog("RTD3 _OFF: MEJ0 returned 0x%x -> fallback DL23 + POFF", (unsigned)rOff);
+        evalLog(kRP01A, "DL23", nullptr, 0);
+        IOSleep(10);
+        rOff = evalLog(kRP01A, "POFF", nullptr, 0);
+    }
+    setLdis(true);
+    evalLog(kEC0, "GATY", nullptr, 0);
+    if (rOff != kIOReturnSuccess) {
+        lhLog("RTD3 _OFF: POFF/MEJ0 returned 0x%x", (unsigned)rOff);
         notifyNhdaDriver(kLhMsgNhdaRtd3DidOn);
         IOLockUnlock(gRtd3Lock);
         return rOff;
@@ -1480,10 +1497,12 @@ static IOReturn lhRtd3PowerOff()
     // Arm Lenovo PCH HDMI (_E02) & USB-C DP (_E03) hotplug GPEs while RTX 5070 is in 0W D3cold (ssdt17 PXP_._OFF)
     evalLog(kGZFD, "HTPL", nullptr, 0);
 
+    if (gNvPmWaitedPtr) gLastNvPmWaited = *gNvPmWaitedPtr;
+    gPmGateWakeLogged = -1;
     gRtd3State = 3;
     gRtd3OffCnt++;
     gNeedsWakeReflip = false;
-    lhLog("RTD3 -> D3cold (0W): _DSW + DL23 + POFF + LDIS=1 + GZFD.HTPL complete (off_count=%d)", gRtd3OffCnt);
+    lhLog("RTD3 -> D3cold (0W): _DSW + MEJ0(GATY=0+DL23+POFF) + LDIS=1 + GZFD.HTPL complete (off_count=%d)", gRtd3OffCnt);
     IOLog("LegionHybrid: RTD3 -> D3cold (0W) complete (off_count=%d, HPD GPE armed)\n", gRtd3OffCnt);
     IOLockUnlock(gRtd3Lock);
     return kIOReturnSuccess;
@@ -1513,6 +1532,8 @@ static IOReturn lhRtd3PowerOn()
         if (px0) px0->release();
         if (vid0 == 0x10de) {
             rp->release();
+            if (gNvPmWaitedPtr) gLastNvPmWaited = *gNvPmWaitedPtr;
+            gPmGateWakeLogged = -1;
             gRtd3OnCnt++;
             lhLog("RTD3 _ON: link & 0x10de already active (LSTS=0x%04x)", lsts0);
             IOLockUnlock(gRtd3Lock);
@@ -1575,9 +1596,13 @@ static IOReturn lhRtd3PowerOn()
         gRtd3Rollbacks++;
         lhLog("RTD3 _ON ROLLBACK: DLLA=0 after 2000ms (LSTS=0x%04x) -> immediate DL23+POFF+LDIS=1", lsts);
         IOLog("LegionHybrid: RTD3 _ON ROLLBACK: DLLA=0 after 2000ms -> immediate DL23+POFF+LDIS=1\n");
-        evalLog(kRP01A, "DL23", nullptr, 0);
-        evalLog(kRP01A, "POFF", nullptr, 0);
+        if (evalLog(kRP01A, "MEJ0", nullptr, 0) != kIOReturnSuccess) {
+            evalLog(kRP01A, "DL23", nullptr, 0);
+            evalLog(kRP01A, "POFF", nullptr, 0);
+        }
         setLdis(true);
+        if (gNvPmWaitedPtr) gLastNvPmWaited = *gNvPmWaitedPtr;
+        gPmGateWakeLogged = -1;
         gRtd3State = 3;
         IOLockUnlock(gRtd3Lock);
         return kIOReturnNotResponding;
@@ -1600,10 +1625,14 @@ static IOReturn lhRtd3PowerOn()
         gRtd3Rollbacks++;
         lhLog("RTD3 _ON ROLLBACK: LSTS=0x%04x but 3:0:0 vid=0x%04x != 0x10de -> DL23+POFF+LDIS=1", lsts, vid);
         IOLog("LegionHybrid: RTD3 _ON ROLLBACK: 3:0:0 vid=0x%04x -> DL23+POFF+LDIS=1\n", vid);
-        evalLog(kRP01A, "DL23", nullptr, 0);
-        evalLog(kRP01A, "POFF", nullptr, 0);
+        if (evalLog(kRP01A, "MEJ0", nullptr, 0) != kIOReturnSuccess) {
+            evalLog(kRP01A, "DL23", nullptr, 0);
+            evalLog(kRP01A, "POFF", nullptr, 0);
+        }
         setLdis(true);
         evalLog(kGZFD, "HTPL", nullptr, 0);
+        if (gNvPmWaitedPtr) gLastNvPmWaited = *gNvPmWaitedPtr;
+        gPmGateWakeLogged = -1;
         gRtd3State = 3;
         IOLockUnlock(gRtd3Lock);
         return kIOReturnDeviceError;
@@ -1616,6 +1645,8 @@ static IOReturn lhRtd3PowerOn()
     absolutetime_to_nanoseconds(mach_absolute_time(), &t1_ns);
     unsigned wakeMs = (unsigned)((t1_ns > t0_ns) ? ((t1_ns - t0_ns) / 1000000ULL) : 0);
 
+    if (gNvPmWaitedPtr) gLastNvPmWaited = *gNvPmWaitedPtr;
+    gPmGateWakeLogged = -1;
     gRtd3State = 0;
     gRtd3OnCnt++;
     gNeedsWakeReflip = true;
@@ -1662,11 +1693,17 @@ static uint32_t lhHookedNvrmRtd3Heads(void *ctx)
         // If WindowServer or another thread blocks inside nv_xnu_pm_enter() while NVRM is in D3cold
         // (e.g. evicting an IOSurface backed by parked NVVidMemory), nv_rtd3_poll() wouldn't wake on
         // filtered NVAccel clients alone. Wake the GPU once so gpuResume() clears gNvPmClosed.
+        if (gRtd3State == 3 && gWakeForSleep) {
+            lhLog("RTD3 S3-sleep wake: waking dGPU D3cold -> D0 before NVRM suspend");
+            return 1;
+        }
         if (gRtd3State == 3 && gNvPmClosedPtr && gNvPmWaitedPtr && *gNvPmClosedPtr) {
             int64_t w = *gNvPmWaitedPtr;
             if (w != gLastNvPmWaited) {
-                gLastNvPmWaited = w;
-                lhLog("RTD3 PM-gate wake: nv_xnu_pm_enter waited=%lld while in D3cold", (long long)w);
+                if (gPmGateWakeLogged != w) {
+                    gPmGateWakeLogged = w;
+                    lhLog("RTD3 PM-gate wake: nv_xnu_pm_enter waited=%lld while in D3cold", (long long)w);
+                }
                 return 1;
             }
         }
@@ -2534,6 +2571,35 @@ static void lhUnregister()
     sysctl_unregister_oid(&sysctl__debug_legionhybrid_armed);
 }
 
+static IOReturn lhSleepWakeHandler(void *, void *, UInt32 messageType, IOService *, void *, vm_size_t)
+{
+    if (!gArmed) return kIOReturnSuccess;
+    if (messageType == kIOMessageSystemWillSleep) {
+        if (gRtd3Enable && gRtd3State == 3) {
+            gWakeForSleep = true;
+            lhLog("pm: WillSleep with rtd3_state=D3 -> waiting for D0");
+            for (int i = 0; i < 70 && gRtd3State == 3; i++) IOSleep(50);
+            gWakeForSleep = false;
+            lhLog("pm: WillSleep settle -> rtd3_state=D%d", gRtd3State);
+        }
+    } else if (messageType == kIOMessageSystemHasPoweredOn) {
+        gWakeForSleep = false;
+        if (gNvPmWaitedPtr) gLastNvPmWaited = *gNvPmWaitedPtr;
+        gPmGateWakeLogged = -1;
+        // BIOS S3 resume re-enables RP01 slotctl (0x1029) & shared GSI 16 hotpInt; re-mask immediately.
+        gRpIrqDisabled = false;
+        maskRp01HotplugAndSaveBridge();
+        evalLog(kEC0, "GATY", nullptr, 0);
+        if (gRtd3State == 0) {
+            gNeedsWakeReflip = true;
+            gFbArmRetries = 10;
+            lhLog("pm: HasPoweredOn -> scheduling hotplug/display probe (1800 ms)");
+            lhScheduleFbProbe(12, 1800);
+        }
+    }
+    return kIOReturnSuccess;
+}
+
 extern "C" kern_return_t _start(kmod_info_t *, void *)
 {
     char v[8] = {};
@@ -2560,6 +2626,7 @@ extern "C" kern_return_t _start(kmod_info_t *, void *)
 extern "C" kern_return_t _stop(kmod_info_t *, void *)
 {
     lhUnregister();
+    if (gSleepWakeNote) { gSleepWakeNote->remove(); gSleepWakeNote = nullptr; }
     if (gWatch) { gWatchLeft = 0; thread_call_cancel_wait(gWatch); thread_call_free(gWatch); gWatch = nullptr; }
     if (gHpdNotifyCall) { thread_call_cancel_wait(gHpdNotifyCall); thread_call_free(gHpdNotifyCall); gHpdNotifyCall = nullptr; }
     if (gFbProbeCall) { gFbProbeLeft = 0; thread_call_cancel_wait(gFbProbeCall); thread_call_free(gFbProbeCall); gFbProbeCall = nullptr; }
@@ -2582,6 +2649,10 @@ public:
         IOLockLock(gLock);
         lhTryInstallRtd3Hook();
         IOLockUnlock(gLock);
+        if (!gSleepWakeNote) {
+            gSleepWakeNote = registerPrioritySleepWakeInterest(&lhSleepWakeHandler, nullptr, nullptr);
+            lhLog("pm: sleep/wake notifier %p", gSleepWakeNote);
+        }
         registerService();
         return true;
     }

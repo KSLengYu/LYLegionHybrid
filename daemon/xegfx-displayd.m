@@ -91,6 +91,11 @@ static io_iterator_t g_nvfb_pub_it = IO_OBJECT_NULL;
 static io_iterator_t g_nvfb_term_it = IO_OBJECT_NULL;
 static io_iterator_t g_disp_pub_it = IO_OBJECT_NULL;
 static io_iterator_t g_disp_term_it = IO_OBJECT_NULL;
+static io_connect_t g_pm_root_port = IO_OBJECT_NULL;
+static IONotificationPortRef g_pm_notify_port = NULL;
+static io_object_t g_pm_notifier = IO_OBJECT_NULL;
+static bool g_system_sleeping = false;
+static CFAbsoluteTime g_sleep_wake_grace_until = 0.0;
 
 static void dlog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void dlog(const char *fmt, ...) {
@@ -569,6 +574,10 @@ static void check_display_modes(bool fromCallback) {
     uint32_t count = 0;
     CGError listErr = CGGetActiveDisplayList(12, ids, &count);
     if (listErr != kCGErrorSuccess || count == 0) {
+        if (g_system_sleeping || CFAbsoluteTimeGetCurrent() < g_sleep_wake_grace_until) {
+            g_cg_fail_streak = 0;
+            return;
+        }
         if (!fromCallback && !g_blanked_by_daemon && !g_clamshell_disabled &&
             g_ws_pid > 0 && find_windowserver_pid() == g_ws_pid) {
             const bool earlyBoot = (boot_age_sec() < 25);
@@ -1161,6 +1170,63 @@ static void on_iokit_match(void *refcon, io_iterator_t iterator) {
     schedule_hotplug_burst(why ? why : "IOKit match");
 }
 
+static bool wake_dgpu_to_d0_sync(int timeout_ms) {
+    if (sys_get_int("debug.legionhybrid_rtd3_state", 0) != 3) return true;
+    io_service_t nvr = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NVRM"));
+    if (nvr) {
+        io_connect_t conn = IO_OBJECT_NULL;
+        if (IOServiceOpen(nvr, mach_task_self(), 0, &conn) == KERN_SUCCESS && conn != IO_OBJECT_NULL) {
+            int steps = (timeout_ms + 49) / 50;
+            if (steps < 1) steps = 1;
+            for (int i = 0; i < steps; i++) {
+                if (sys_get_int("debug.legionhybrid_rtd3_state", 0) == 0) break;
+                usleep(50000);
+            }
+            IOServiceClose(conn);
+        }
+        usleep(100000);
+        IOObjectRelease(nvr);
+    }
+    return sys_get_int("debug.legionhybrid_rtd3_state", 0) == 0;
+}
+
+static void on_system_power_event(void *refcon, io_service_t service, natural_t messageType, void *messageArgument) {
+    (void)refcon; (void)service;
+    switch (messageType) {
+        case kIOMessageCanSystemSleep:
+            if (g_pm_root_port != IO_OBJECT_NULL) {
+                IOAllowPowerChange(g_pm_root_port, (long)messageArgument);
+            }
+            break;
+        case kIOMessageSystemWillSleep:
+            g_system_sleeping = true;
+            g_cg_fail_streak = 0;
+            if (g_rtd3_wake_conn != IO_OBJECT_NULL) {
+                IOServiceClose(g_rtd3_wake_conn);
+                g_rtd3_wake_conn = IO_OBJECT_NULL;
+            }
+            if (sys_get_int("debug.legionhybrid_rtd3_state", 0) == 3) {
+                dlog("pm: WillSleep while dGPU in D3cold -> waking to D0 before NVRM suspend");
+                bool ok = wake_dgpu_to_d0_sync(3500);
+                dlog("pm: WillSleep D3cold->D0 ok=%d (rtd3_state=D%d)",
+                     (int)ok, sys_get_int("debug.legionhybrid_rtd3_state", -1));
+            }
+            if (g_pm_root_port != IO_OBJECT_NULL) {
+                IOAllowPowerChange(g_pm_root_port, (long)messageArgument);
+            }
+            break;
+        case kIOMessageSystemHasPoweredOn:
+            g_system_sleeping = false;
+            g_sleep_wake_grace_until = CFAbsoluteTimeGetCurrent() + 6.0;
+            g_cg_fail_streak = 0;
+            dlog("pm: HasPoweredOn -> scheduling hotplug/mode burst");
+            schedule_hotplug_burst("system wake");
+            break;
+        default:
+            break;
+    }
+}
+
 static void setup_iokit_notifications(void) {
     g_notify_port = IONotificationPortCreate(kIOMainPortDefault);
     if (!g_notify_port) return;
@@ -1189,9 +1255,30 @@ static void setup_iokit_notifications(void) {
             IOServiceMatching("IODisplayConnect"), on_iokit_match, (void *)"IODisplayConnect term", &g_disp_term_it) == KERN_SUCCESS) {
         drain_io_iterator(g_disp_term_it);
     }
+
+    g_pm_root_port = IORegisterForSystemPower(NULL, &g_pm_notify_port, on_system_power_event, &g_pm_notifier);
+    if (g_pm_root_port != IO_OBJECT_NULL && g_pm_notify_port) {
+        CFRunLoopSourceRef pmSrc = IONotificationPortGetRunLoopSource(g_pm_notify_port);
+        if (pmSrc) CFRunLoopAddSource(CFRunLoopGetMain(), pmSrc, kCFRunLoopCommonModes);
+        dlog("pm: registered IORegisterForSystemPower");
+    } else {
+        dlog("pm: IORegisterForSystemPower FAILED");
+    }
 }
 
 static void clean_exit_handler(void) {
+    if (g_pm_notifier != IO_OBJECT_NULL) {
+        IODeregisterForSystemPower(&g_pm_notifier);
+        g_pm_notifier = IO_OBJECT_NULL;
+    }
+    if (g_pm_notify_port) {
+        IONotificationPortDestroy(g_pm_notify_port);
+        g_pm_notify_port = NULL;
+    }
+    if (g_pm_root_port != IO_OBJECT_NULL) {
+        IOServiceClose(g_pm_root_port);
+        g_pm_root_port = IO_OBJECT_NULL;
+    }
     if (g_rtd3_wake_conn != IO_OBJECT_NULL) {
         IOServiceClose(g_rtd3_wake_conn);
         g_rtd3_wake_conn = IO_OBJECT_NULL;
