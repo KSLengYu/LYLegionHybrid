@@ -22,7 +22,7 @@ on_shutdown() {
   log "SIGTERM-START xeflip=$xf0 iop_flip=$if0 xf_homes=$xfh0 xf_idle=$xfi0 iop_home=$ifh0 rtd3=$rtd3_0"
 
   # 1. Disarm zero-copy scanout on both Intel eDP and NVIDIA DP/HDMI and accelerate xeflip slot release to 100ms
-  sysctl -w debug.nvaccel_iop_flip=0 debug.nvaccel_xeflip_idle_ms=100 debug.nvaccel_xeflip=0 >/dev/null 2>&1 || true
+  sysctl -w debug.nvaccel_iop_flip=0 debug.nvaccel_xeflip_idle_ms=100 debug.nvaccel_xeflip_gpu_scale=0 debug.nvaccel_xeflip=0 >/dev/null 2>&1 || true
   nvram xeintelfb-starts=%00 >/dev/null 2>&1 || true
   nvram xegfx-auto-starts=%00 >/dev/null 2>&1 || true
 
