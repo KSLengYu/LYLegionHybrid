@@ -25,6 +25,7 @@ rm -f /Library/XeGfx/desktop/xegfx-displayd \
       /Library/XeGfx/desktop/shutdown-quiesce.sh \
       /Library/XeGfx/desktop/rtd3-on \
       /usr/local/bin/legion-dgpu \
-      /usr/local/bin/xegfx-desktop-on
+      /usr/local/bin/xegfx-desktop-on \
+      /usr/local/bin/legion-sleep-tune
 
 echo "DONE: uninstalled LegionHybrid daemons and CLI helpers."

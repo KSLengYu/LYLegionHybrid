@@ -196,6 +196,9 @@ cmd_on() {
         exit 6
     fi
 
+    # PCIe Base Spec 6.6.1: wait >=100ms after DL_Active before first config probe to avoid CRS CPU stall
+    sleep 0.15
+
     local saved_xeflip
     saved_xeflip=$(sysctl -n debug.nvaccel_xeflip 2>/dev/null || echo 0)
     if [ "$saved_xeflip" = "1" ]; then

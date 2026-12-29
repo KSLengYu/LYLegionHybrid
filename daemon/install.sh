@@ -38,6 +38,7 @@ install -m 755 -o root -g wheel "$D/autostart-boot.sh" /Library/XeGfx/desktop/au
 install -m 755 -o root -g wheel "$D/shutdown-quiesce.sh" /Library/XeGfx/desktop/shutdown-quiesce.sh
 install -m 755 -o root -g wheel "$D/legion-dgpu" /usr/local/bin/legion-dgpu
 install -m 755 -o root -g wheel "$D/xegfx-desktop-on" /usr/local/bin/xegfx-desktop-on
+install -m 755 -o root -g wheel "$D/sleep-tune.sh" /usr/local/bin/legion-sleep-tune
 
 if [ ! -f /Library/GPUBundles/nvmtl-allow.txt ]; then
   cat > /Library/GPUBundles/nvmtl-allow.txt <<'EOF'

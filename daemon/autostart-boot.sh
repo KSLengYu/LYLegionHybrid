@@ -227,6 +227,7 @@ if [ "${frames:-0}" -gt 0 ] && [ -n "$latest_run" ] && [ -n "$ws_after" ] && [ "
       else
         ws=$(pgrep -x WindowServer | head -1 || true)
         f0=$(sysctl -n debug.xegfx_iop_fail 2>/dev/null || echo 0)
+        sysctl -w debug.nvaccel_xeflip_threads=16 debug.nvaccel_xeflip_gpu_scale=1 > /dev/null 2>&1 || true
         sysctl -w debug.nvaccel_xeflip=1 > /dev/null 2>&1 || true
         g=$(sysctl -n debug.nvaccel_xeflip_ggtt 2>/dev/null || echo "")
         case "$g" in

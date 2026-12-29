@@ -11,7 +11,7 @@ Experimental build under ongoing optimization; some hotplug, wake, and dual-GPU 
 ## Repository layout
 
 - `kext/` (`com.kslengyu.LegionHybrid`, **0.4.3**): EC `REJF(2)` / `RP01` `LDIS` guards, `PON_`/`L23D` power-on with 2.0 s `DLLA` rollback, `RP01.MEJ0()` RTD3 power-off (`EC0.GATY=0` + `DL23` + `POFF`), `GZFD` `0xe3`/`0xe7` notify filter, S3 `registerPrioritySleepWakeInterest` pre-sleep wake and post-wake `RP01` IRQ re-masking, PCI rescan, runtime AuxKC `__TEXT,__text` masked signature scan for `NVRM` + `NVRMFB` (`scantest` `7/7` in `3 ms`), `NVAccel::getClientIterator()` dummy-client filter, `nv_xnu_pm_enter` PM-gate wakeup, and `NHDA@0,1` (`10de:22eb`) 64-dword PCI/MSI/PCIe save/restore + `IOService::message()` RTD3 notifications (`0xe0004c40` / `0xe0004c41`, `nhdamsg off|on`).
-- `daemon/` (`com.kslengyu.legionhybrid.*`): **xegfx-displayd.m**, **legion-dgpu**, **xegfx-desktop-on**, **autostart-boot.sh**, **shutdown-quiesce.sh**, LaunchDaemon plists, and **install.sh** / **uninstall.sh**.
+- `daemon/` (`com.kslengyu.legionhybrid.*`): **xegfx-displayd.m**, **legion-dgpu**, **xegfx-desktop-on**, **sleep-tune.sh** (`/usr/local/bin/legion-sleep-tune`), **autostart-boot.sh**, **shutdown-quiesce.sh**, LaunchDaemon plists, and **install.sh** / **uninstall.sh**.
 - `patches/`: **nullmoth_341_hybrid_plugin.patch** (Hybrid dual-GPU/RTD3/hotplug/`NVMTL_GPU` patch against NullMoth **v3.4.1** `plugin/`), **hybrid_plugin_wip.patch** (`WTLIntelGfx` `plugin/` patch), and **nvencvt_pci_class_rtd3.patch** (`mickys/nvenc` PCI `class-code` filter + `D3cold` wake in `rm_open()`).
 
 ## Requirements
@@ -33,6 +33,16 @@ Build and install **xegfx-displayd**, CLI helpers, and LaunchDaemons:
 ```bash
 sudo bash daemon/install.sh
 ```
+
+Optional S3 sleep speed and wake timeout tuning (not run by **install.sh**):
+
+```bash
+legion-sleep-tune status
+sudo legion-sleep-tune apply --efi /Volumes/1401/EFI/OC/config.plist
+sudo legion-sleep-tune rollback --efi /Volumes/1401/EFI/OC/config.plist
+```
+
+**legion-sleep-tune** sets `pmset -a womp 0 ttyskeepawake 0 tcpkeepalive 0 powernap 0 proximitywake 0 standby 0 hibernatemode 0` (leaving `sleep`/`displaysleep` intact), writes `DarkWake Linger Duration = 0` (`15 s -> 0 s`) and restarts `powerd`, disables `CoreRCPlugin` HDMI-CEC (`CEC.Enabled=false`, caps 30 s stall), adds `NVRM_FLUSH_TIMEOUT_MS=30000` in `nvrm610.conf`, and adds `iognotifyto=3` (`90 s -> 3 s` cap; override with `IOG_NOTIFY_TO`) to the target `config.plist` and live NVRAM. Backups go to `/Users/Shared/legion-diag/backup-sleep-speed-<timestamp>`.
 
 ## Observed status on test hardware
 
@@ -67,6 +77,7 @@ sudo bash daemon/install.sh
 - `watchthelight` ([watchthelight-labs/WTLHybridGfx](https://github.com/watchthelight-labs/WTLHybridGfx), [watchthelight-labs/WTLLegionCpuPower](https://github.com/watchthelight-labs/WTLLegionCpuPower)): original `LegionHybrid` ACPI/PCI base (`BSD-2-Clause`) and `LegionCpuPower` (`WTLLegionCpuPower`).
 - NullMoth Systems ([nullmoth/nvidia-macos-driver](https://github.com/nullmoth/nvidia-macos-driver)): `NVRM`, `NVRMFB`, `NVAccel`, `NVRMAGDC`, and `NVMTLDriver` (`PolyForm-Noncommercial-1.0.0`).
 - `mickys` (`mickys/nvenc`): upstream encoder/decoder patched by **patches/nvencvt_pci_class_rtd3.patch** (`MIT`).
+- `Game-5040` ([Game-5040/s0ix-sleep-macos](https://github.com/Game-5040/s0ix-sleep-macos)): `CoreRCPlugin`, `DarkWake Linger Duration`, `iognotifyto`, and `NVRM_FLUSH_TIMEOUT_MS` sleep tuning references (`MIT`).
 - `KSLengYu`: **LegionHybrid 0.4.3** guards/RTD3 hooks, **xegfx-displayd**, boot/shutdown daemons, and **legion-dgpu**.
 
 Repository files follow `BSD-2-Clause` ([LICENSE](LICENSE) and [NOTICE](NOTICE)). Applying **patches/nullmoth_341_hybrid_plugin.patch** or **patches/hybrid_plugin_wip.patch** to `plugin/` produces plugin code governed by `PolyForm-Noncommercial-1.0.0`.
