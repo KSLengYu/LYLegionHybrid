@@ -9,7 +9,7 @@ Attribution & Scope Notes
 1. kext/ (com.kslengyu.LegionHybrid):
    Originally derived from watchthelight's WTLHybridGfx work
    (watchthelight-labs/WTLHybridGfx, BSD 2-Clause), extended by KSLengYu
-   to 0.4.3 with EC REJF(2) checks, RP01 LDIS pre-clear, 2.0s DLLA
+   to 0.4.7 with EC REJF(2) checks, RP01 LDIS pre-clear, 2.0s DLLA
    rollback protection, an IOACPIPlatformDevice RTD3 (nvrtd3=1) bridge
    via RP01.MEJ0(), GZFD 0xe3/0xe7 notify filtering, S3 sleep/wake hooks
    (registerPrioritySleepWakeInterest), NHDA@0,1 PCI/MSI/PCIe save/restore

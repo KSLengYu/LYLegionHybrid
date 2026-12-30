@@ -133,20 +133,34 @@ with open(cfg, "r", encoding="utf-8", newline="") as f:
 # Find the NVRAM -> Add -> 7C436110-AB2A-4BBB-A880-FE41995C9F82 dict so we only touch the right boot-args.
 guid = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
 guid_pat = re.compile(r"<key>" + re.escape(guid) + r"</key>\s*<dict>")
-# Match the occurrence under NVRAM -> Add so we cannot hit DeviceProperties -> Add.
+# Match the occurrence under NVRAM -> Add and bound search to that exact <dict>...</dict> block.
+def find_dict_end(s, start):
+    depth = 1
+    for m in re.finditer(r"<dict\s*>|</dict\s*>", s[start:]):
+        if m.group(0).startswith("</"):
+            depth -= 1
+            if depth == 0:
+                return start + m.start()
+        else:
+            depth += 1
+    raise SystemExit("unterminated <dict> block")
+
 nvram_m = re.search(r"<key>NVRAM</key>\s*<dict>", text)
 if not nvram_m:
     raise SystemExit("NVRAM dict not found")
-add_m = re.search(r"<key>Add</key>\s*<dict>", text[nvram_m.end():])
+nvram_end = find_dict_end(text, nvram_m.end())
+add_m = re.search(r"<key>Add</key>\s*<dict>", text[nvram_m.end():nvram_end])
 if not add_m:
     raise SystemExit("NVRAM Add dict not found")
-add_end = nvram_m.end() + add_m.end()
-guid_m = guid_pat.search(text, add_end)
+add_start = nvram_m.end() + add_m.end()
+add_end = find_dict_end(text, add_start)
+guid_m = guid_pat.search(text, add_start, add_end)
 if not guid_m:
     raise SystemExit(f"GUID {guid} dict not found under NVRAM Add")
+guid_dict_end = find_dict_end(text, guid_m.end())
 
 ba_pat = re.compile(r"(<key>boot-args</key>\s*<string>)([^<]*)(</string>)")
-ba_m = ba_pat.search(text, guid_m.end())
+ba_m = ba_pat.search(text, guid_m.end(), guid_dict_end)
 if not ba_m:
     raise SystemExit("boot-args string not found under NVRAM Add")
 

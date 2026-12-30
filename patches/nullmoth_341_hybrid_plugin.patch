@@ -430,3 +430,140 @@ index 393654c..ef78af4 100644
      return h;
  }
  int nvmtl_vk_surface_share_on(void)
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index 1062684..42c2aa5 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -2518,6 +2529,19 @@ static MTLDataType nvmtl_ci_air_dtype(NSDictionary *nodes, NSString *ref) {
+     }
+ }
+ @implementation NVMTLFunction
++- (NSDictionary *)nvmtlForeignStitchInfo {
++    NVMTLLibrary *lib = [_lib isKindOfClass:[NVMTLLibrary class]] ? (NVMTLLibrary *)_lib : nil;
++    NSMutableDictionary *d = [NSMutableDictionary dictionaryWithCapacity:6];
++    if (_fname) d[@"fname"] = _fname;
++    if (_specName.length) d[@"specName"] = _specName;
++    if (_fcv) d[@"fcv"] = _fcv;
++    if (lib) {
++        d[@"libObj"] = lib;
++        if (lib->_raw.length) d[@"raw"] = lib->_raw;
++        if (lib->_rawPath.length) d[@"rawPath"] = lib->_rawPath;
++    }
++    return d;
++}
+ - (NSDictionary<NSString *, MTLFunctionConstant *> *)functionConstantsDictionary {
+     static char key;
+     NSDictionary *cached = objc_getAssociatedObject(self, &key);
+diff --git a/plugin/NVMTLDevice.m b/plugin/NVMTLDevice.m
+--- a/plugin/NVMTLDevice.m
++++ b/plugin/NVMTLDevice.m
+@@ -2630,11 +2630,96 @@ - (id<MTLLibrary>)newLibraryWithStitchedDescriptor:(id)desc error:(NSError **)err {
+     return mine;
+ }
+ 
++- (id<MTLLibrary>)nvmtlAppleTwinForForeignInfo:(NSDictionary *)info {
++    id libObj = info[@"libObj"];
++    static NSMapTable *foreignTwins;
++    static dispatch_once_t ftOnce;
++    dispatch_once(&ftOnce, ^{
++        foreignTwins = [NSMapTable weakToStrongObjectsMapTable];
++    });
++    if (libObj) {
++        @synchronized (foreignTwins) {
++            id cached = [foreignTwins objectForKey:libObj];
++            if (cached) return cached;
++        }
++    }
++    Class base = class_getSuperclass(object_getClass(self));
++    if (!base) return nil;
++    id apple = nil;
++    NSString *fp = info[@"rawPath"];
++    if (fp.length && class_respondsToSelector(base, @selector(newLibraryWithURL:error:))) {
++        struct objc_super usup = { self, base };
++        NSError *ue = nil;
++        apple = ((id (*)(struct objc_super *, SEL, NSURL *, NSError **))objc_msgSendSuper)(
++                    &usup, @selector(newLibraryWithURL:error:), [NSURL fileURLWithPath:fp], &ue);
++    }
++    NSData *raw = info[@"raw"];
++    if (!apple && !raw.length && fp.length) {
++        raw = [NSData dataWithContentsOfFile:fp options:NSDataReadingMappedIfSafe error:NULL];
++    }
++    if (!apple && raw.length && class_respondsToSelector(base, @selector(newLibraryWithData:error:))) {
++        dispatch_block_t keep = ^{ (void)raw; };
++        dispatch_data_t dd = dispatch_data_create(raw.bytes, raw.length,
++                                                  dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), keep);
++        struct objc_super sup = { self, base };
++        NSError *e = nil;
++        apple = ((id (*)(struct objc_super *, SEL, dispatch_data_t, NSError **))objc_msgSendSuper)(
++                    &sup, @selector(newLibraryWithData:error:), dd, &e);
++        if (!apple && e) {
++            nvlog("apple twin (foreign): super refused %lu B container: %s",
++                  (unsigned long)raw.length, [e localizedDescription].UTF8String ?: "(no reason)");
++        }
++    }
++    if (apple && libObj) {
++        @synchronized (foreignTwins) { [foreignTwins setObject:apple forKey:libObj]; }
++        nvlog("apple twin (foreign): bridged cross-device library -> %s", object_getClassName(apple));
++    }
++    return apple;
++}
++
+ - (NSArray *)nvmtlAppleFunctionsFor:(NSArray *)fns what:(const char *)what swapped:(NSUInteger *)swappedOut error:(NSError **)err {
+     if (err) *err = nil;
+     if (swappedOut) *swappedOut = 0;
+     NSMutableArray *subbed = [NSMutableArray arrayWithCapacity:fns.count];
+     NSUInteger swapped = 0;
+     for (id f in fns) {
+-        if (![f isKindOfClass:[NVMTLFunction class]]) { [subbed addObject:f]; continue; }
++        if (![f isKindOfClass:[NVMTLFunction class]]) {
++            if ([f respondsToSelector:@selector(nvmtlForeignStitchInfo)]) {
++                NSDictionary *info = ((id (*)(id, SEL))objc_msgSend)(f, @selector(nvmtlForeignStitchInfo));
++                NSString *fname = info[@"fname"] ?: @"";
++                NSString *specName = info[@"specName"];
++                id fcv = info[@"fcv"];
++                id<MTLLibrary> twin = [self nvmtlAppleTwinForForeignInfo:info];
++                id<MTLFunction> af = nil;
++                if (twin && specName.length) {
++                  if (@available(macOS 11.0, *)) {
++                    MTLFunctionDescriptor *fd = [MTLFunctionDescriptor functionDescriptor];
++                    fd.name = fname; fd.specializedName = specName;
++                    if (fcv) fd.constantValues = fcv;
++                    NSError *fe = nil;
++                    af = [twin newFunctionWithDescriptor:fd error:&fe];
++                  }
++                }
++                if (twin && !af && fcv) {
++                  if (@available(macOS 10.12, *)) {
++                    NSError *fe = nil;
++                    af = [twin newFunctionWithName:fname constantValues:fcv error:&fe];
++                  }
++                }
++                if (twin && !af) af = [twin newFunctionWithName:fname];
++                if (!af) {
++                    nvlog("%s: no Apple twin for foreign %s \"%s\" - refusing to avoid compiler crash",
++                          what, object_getClassName(f), fname.UTF8String);
++                    return nvmtl_fail(err, [NSString stringWithFormat:@"%s: cannot bridge foreign function \"%@\"", what, fname]);
++                }
++                [subbed addObject:af]; swapped++; continue;
++            }
++            const char *fcls = object_getClassName(f);
++            if (fcls && strstr(fcls, "MTLFunction") && strncmp(fcls, "_MTL", 4) != 0 && strncmp(fcls, "MTL", 3) != 0) {
++                nvlog("%s: refusing unknown non-Apple function class %s", what, fcls);
++                return nvmtl_fail(err, [NSString stringWithFormat:@"%s: refusing foreign function class %s", what, fcls]);
++            }
++            [subbed addObject:f];
++            continue;
++        }
+         NVMTLFunction *ours = (NVMTLFunction *)f;
+@@ -2733,6 +2818,12 @@ - (id<MTLLibrary>)nvmtlBridgeAppleLibrary:(id)apple what:(const char *)what error:(NSError **)err {
+     return mine;
+ }
+ - (id)nvmtlLinkCI:(SEL)s functions:(id)fns info:(const void *)info error:(NSError **)err {
++    if ([fns isKindOfClass:[NSArray class]] && [(NSArray *)fns count] > 0) {
++        NSUInteger sw = 0;
++        NSArray *sub = [self nvmtlAppleFunctionsFor:(NSArray *)fns what:sel_getName(s) swapped:&sw error:err];
++        if (!sub) return nil;
++        if (sw) fns = sub;
++    }
+     struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) };
+     id apple = ((id (*)(struct objc_super *, SEL, id, const void *, NSError **))objc_msgSendSuper)(&sup, s, fns, info, err);

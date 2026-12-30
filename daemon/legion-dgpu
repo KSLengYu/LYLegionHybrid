@@ -128,6 +128,12 @@ cmd_status() {
 cmd_on() {
     need_root "$@"
     mkdir -p "$(dirname "$LOG")"
+    if [ -L "$LOG" ]; then rm -f "$LOG"; fi
+    if [ -f "$LOG" ] && [ "$(wc -l < "$LOG" 2>/dev/null || echo 0)" -gt 600 ]; then
+        local ltmp
+        ltmp="$(mktemp "$(dirname "$LOG")/.legion-dgpu.log.XXXXXX")"
+        tail -n 400 "$LOG" > "$ltmp" 2>/dev/null && mv -f "$ltmp" "$LOG" || rm -f "$ltmp"
+    fi
     echo "== $(date "+%F %T") legion-dgpu on ==" >> "$LOG"
     [ "$(sysctl -n debug.legionhybrid_armed 2>/dev/null || echo 0)" = "1" ] || {
         echo "ABORT: debug.legionhybrid_armed != 1" | tee -a "$LOG"; exit 3
@@ -200,14 +206,20 @@ cmd_on() {
     sleep 0.15
 
     lh rescan
-    local rc=7
-    for i in $(seq 1 80); do
-        if lh_nv_present; then
-            echo "RTX 5070 enumerated on PCI (poll #$i)" | tee -a "$LOG"
-            rc=0
-            break
+    local rc=7 pass
+    for pass in 1 2; do
+        for i in $(seq 1 $([ "$pass" -eq 1 ] && echo 80 || echo 20)); do
+            if lh_nv_present; then
+                echo "RTX 5070 enumerated on PCI (pass $pass poll #$i)" | tee -a "$LOG"
+                rc=0
+                break 2
+            fi
+            sleep 0.05
+        done
+        if [ "$pass" -eq 1 ]; then
+            echo "WARNING: NV device not visible after first rescan; retrying rescan once" | tee -a "$LOG"
+            lh rescan || true
         fi
-        sleep 0.05
     done
     for i in $(seq 1 20); do
         if [ -n "$(sysctl -n debug.nvaccel_headless 2>/dev/null || echo "")" ]; then
@@ -239,12 +251,14 @@ cmd_on() {
                 if [ "${m:-0}" -le 0 ]; then
                     echo "WARNING: nvaccel_surface_gpu_marks=0 (WindowServer not compositing on dGPU), leaving nvaccel_iop_flip=0" | tee -a "$LOG"
                 elif [ "$(sysctl -n debug.nvaccel_iop_flip 2>/dev/null || echo 0)" != "1" ]; then
+                    local ifail0
+                    ifail0=$(sysctl -n debug.nvaccel_iop_fail 2>/dev/null || echo 0)
                     sysctl -w debug.nvaccel_iop_flip=1 >/dev/null 2>&1 || true
                     sleep 0.5
                     ifail=$(sysctl -n debug.nvaccel_iop_fail 2>/dev/null || echo 0)
-                    if [ "$ifail" -gt 0 ]; then
+                    if [ "${ifail:-0}" -gt "${ifail0:-0}" ]; then
                         sysctl -w debug.nvaccel_iop_flip=0 >/dev/null 2>&1 || true
-                        echo "WARNING: nvaccel_iop_flip caused fail=$ifail, reverted to 0" | tee -a "$LOG"
+                        echo "WARNING: nvaccel_iop_flip caused fail ${ifail0:-0}->${ifail:-0}, reverted to 0" | tee -a "$LOG"
                     else
                         iflips=$(sysctl -n debug.nvaccel_iop_flips 2>/dev/null || echo 0)
                         echo "External display zero-copy flip ARMED (nvaccel_iop_flip=1, marks=$m, iop_ok=$iok, flips=$iflips)" | tee -a "$LOG"
@@ -270,7 +284,12 @@ cmd_on() {
         esac
         killall -9 avconferenced SidecarDisplayAgent 2>/dev/null || true
     fi
-    [ "$rc" -eq 0 ] || echo "WARNING: DLLA=1 but NV device not visible after rescan" | tee -a "$LOG"
+    if [ "$rc" -ne 0 ]; then
+        echo "ROLLBACK: DLLA=1 but NV device not visible after retry -> DL23/POFF/ldis 1" | tee -a "$LOG"
+        lh eval "$RP01" DL23 || true
+        lh eval "$RP01" POFF || true
+        lh ldis 1 || true
+    fi
     return "$rc"
 }
 

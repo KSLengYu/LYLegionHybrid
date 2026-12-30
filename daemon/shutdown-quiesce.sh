@@ -4,14 +4,27 @@
 # SPDX-License-Identifier: BSD-2-Clause
 PATH=/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin
 LOG=/Users/Shared/legion-diag/shutdown-trace.log
-mkdir -p /Users/Shared/legion-diag
-[ -f "$LOG" ] && [ "$(wc -l < "$LOG" 2>/dev/null || echo 0)" -gt 600 ] && tail -n 400 "$LOG" > "$LOG.tmp" && mv -f "$LOG.tmp" "$LOG"
+NO_QUIESCE=/var/run/legionhybrid-no-quiesce
+mkdir -p "$(dirname "$LOG")"
+if [ -L "$LOG" ]; then rm -f "$LOG"; fi
+if [ -f "$LOG" ] && [ "$(wc -l < "$LOG" 2>/dev/null || echo 0)" -gt 600 ]; then
+  LTMP="$(mktemp "$(dirname "$LOG")/.shutdown-trace.XXXXXX")"
+  tail -n 400 "$LOG" > "$LTMP" && mv -f "$LTMP" "$LOG" || rm -f "$LTMP"
+fi
 
 SLP=""
-log() { echo "$(date '+%F %T') [pid=$$] $*" >> "$LOG"; }
+log() {
+  [ -L "$LOG" ] && return 0
+  echo "$(date '+%F %T') [pid=$$] $*" >> "$LOG"
+}
 
 on_shutdown() {
   [ -n "$SLP" ] && kill "$SLP" 2>/dev/null || true
+  if [ -f "$NO_QUIESCE" ]; then
+    rm -f "$NO_QUIESCE"
+    log "SIGTERM skipped (installer/uninstaller reload)"
+    exit 0
+  fi
   local xf0 if0 xfh0 xfi0 ifh0 xf1 if1 xfh1 xfi1 ifh1 rtd3_0 rtd3_1
   xf0=$(sysctl -n debug.nvaccel_xeflip 2>/dev/null || echo -1)
   if0=$(sysctl -n debug.nvaccel_iop_flip 2>/dev/null || echo -1)

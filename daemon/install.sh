@@ -17,19 +17,27 @@ NEW_LABELS=(
   com.kslengyu.legionhybrid.shutdown
 )
 
-echo "==> 1. Unloading legacy and existing LaunchDaemons..."
+NO_QUIESCE=/var/run/legionhybrid-no-quiesce
+TMPBIN="$(mktemp /tmp/xegfx-displayd.XXXXXX)"
+cleanup() {
+  rm -f "$TMPBIN" "$NO_QUIESCE"
+}
+trap cleanup EXIT
+
+echo "==> 1. Building xegfx-displayd..."
+clang -O2 -fobjc-arc "$D/xegfx-displayd.m" \
+  -framework Foundation -framework CoreGraphics -framework IOKit \
+  -o "$TMPBIN"
+
+echo "==> 2. Unloading legacy and existing LaunchDaemons (skipping shutdown quiesce)..."
+touch "$NO_QUIESCE"
 for lbl in "${OLD_LABELS[@]}" "${NEW_LABELS[@]}"; do
   launchctl bootout "system/$lbl" 2>/dev/null || true
   rm -f "/Library/LaunchDaemons/$lbl.plist"
 done
 pkill -x xegfx-displayd 2>/dev/null || true
-
-echo "==> 2. Building xegfx-displayd..."
-TMPBIN="$(mktemp /tmp/xegfx-displayd.XXXXXX)"
-trap 'rm -f "$TMPBIN"' EXIT
-clang -O2 -fobjc-arc "$D/xegfx-displayd.m" \
-  -framework Foundation -framework CoreGraphics -framework IOKit \
-  -o "$TMPBIN"
+sleep 0.3
+rm -f "$NO_QUIESCE"
 
 echo "==> 3. Installing binaries, scripts, and LaunchDaemons..."
 mkdir -p /Library/XeGfx/desktop /usr/local/bin /Library/GPUBundles
@@ -65,7 +73,14 @@ fi
 
 for lbl in "${NEW_LABELS[@]}"; do
   install -m 644 -o root -g wheel "$D/launchd/$lbl.plist" "/Library/LaunchDaemons/$lbl.plist"
-  launchctl bootstrap system "/Library/LaunchDaemons/$lbl.plist"
+  if [ "$lbl" = "com.kslengyu.legionhybrid.boot" ]; then
+    echo "    installed $lbl.plist (will run on next boot; skipping RunAtLoad bootstrap on live desktop)"
+    continue
+  fi
+  launchctl bootstrap system "/Library/LaunchDaemons/$lbl.plist" || {
+    sleep 1
+    launchctl bootstrap system "/Library/LaunchDaemons/$lbl.plist"
+  }
 done
 
 echo "DONE: installed com.kslengyu.legionhybrid daemons."

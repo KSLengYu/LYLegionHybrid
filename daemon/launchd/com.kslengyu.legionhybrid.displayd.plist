@@ -15,8 +15,10 @@
     <key>ThrottleInterval</key>
     <integer>2</integer>
     <key>ExitTimeOut</key>
-    <integer>2</integer>
+    <integer>5</integer>
     <key>ProcessType</key>
-    <string>Interactive</string>
+    <string>Adaptive</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/Shared/legion-diag/xegfx-displayd.err</string>
 </dict>
 </plist>

@@ -1,4 +1,4 @@
-// LegionHybrid 0.3.0: ACPI, PCI, and hardware-safe Runtime D3cold (RTD3 0W) primitives for hybrid graphics on the
+// LegionHybrid 0.4.7: ACPI, PCI, and hardware-safe Runtime D3cold (RTD3 0W) primitives for hybrid graphics on the
 // Lenovo Legion Pro 5 16IAX10 (Arrow Lake iGPU + RTX 5070 Laptop): NVIDIA's _DSM interfaces (NVOP, JT/GC6, GPS,
 // NBCI, NVPCF, PEX), the MXDS display mux, the EC flags, PCI config reads, root-port rescan, and an instance-scoped
 // IOACPIPlatformDevice RTD3 bridge for NVRM's nvrtd3=1 engine (with EC REJF(2) guard, LDIS pre-clear, 2.0s DLLA
@@ -46,11 +46,11 @@ static void lhRegister(); static void lhUnregister();
 static void lhTryInstallRtd3Hook();
 static void lhUninstallRtd3Hook();
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(com.kslengyu.LegionHybrid, "0.4.5", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.kslengyu.LegionHybrid, "0.4.7", _start, _stop) }
 
 static char gLog[16384]; static size_t gLogLen;
 static IOLock *gLock; static IOLock *gRtd3Lock; static IOLock *gLogLock;
-static bool gArmed; static uint32_t gTblIdx = 17;
+static int gArmed = 0; static uint32_t gTblIdx = 17;
 static int gRtd3BootArg = 0;
 static int gRtd3Enable  = 1;
 static int gRtd3Hooked  = 0;
@@ -89,25 +89,52 @@ static IOACPIPlatformDevice *acpiDev(const char *path)
 
 static void fmtResult(OSObject *res, char *rv, size_t len)
 {
+    if (!rv || len == 0) return;
+    rv[0] = '\0';
+    auto append = [&](const char *fmt, ...) __printflike(2, 3) -> bool {
+        size_t cur = strnlen(rv, len);
+        if (cur + 1 >= len) return false;
+        va_list ap;
+        va_start(ap, fmt);
+        int w = vsnprintf(rv + cur, len - cur, fmt, ap);
+        va_end(ap);
+        if (w < 0) { rv[cur] = '\0'; return false; }
+        if ((size_t)w >= len - cur) { rv[len - 1] = '\0'; return false; }
+        return true;
+    };
     if (OSNumber *n = OSDynamicCast(OSNumber, res)) { snprintf(rv, len, "0x%llx", n->unsigned64BitValue()); return; }
-    if (OSString *s = OSDynamicCast(OSString, res)) { snprintf(rv, len, "\"%s\"", s->getCStringNoCopy()); return; }
+    if (OSString *s = OSDynamicCast(OSString, res)) { snprintf(rv, len, "\"%s\"", s->getCStringNoCopy() ? s->getCStringNoCopy() : ""); return; }
     if (OSData *d = OSDynamicCast(OSData, res)) {
-        int o = snprintf(rv, len, "buf[%u]", d->getLength());
+        if (!append("buf[%u]", d->getLength())) return;
         const uint8_t *b = (const uint8_t *)d->getBytesNoCopy();
-        for (unsigned i = 0; b && i < d->getLength() && i < 32 && o < (int)len - 4; i++) o += snprintf(rv + o, len - (size_t)o, " %02x", b[i]);
+        for (unsigned i = 0; b && i < d->getLength() && i < 32; i++) {
+            if (!append(" %02x", b[i])) break;
+        }
         return;
     }
     if (OSArray *arr = OSDynamicCast(OSArray, res)) {
-        int o = snprintf(rv, len, "arr[%u:", arr->getCount());
-        for (unsigned i = 0; i < arr->getCount() && i < 8 && o < (int)len - 24; i++) {
+        if (!append("arr[%u:", arr->getCount())) return;
+        for (unsigned i = 0; i < arr->getCount() && i < 8; i++) {
             OSObject *el = arr->getObject(i);
-            if (OSString *s = OSDynamicCast(OSString, el)) o += snprintf(rv + o, len - (size_t)o, " \"%s\"", s->getCStringNoCopy());
-            else if (OSNumber *n = OSDynamicCast(OSNumber, el)) o += snprintf(rv + o, len - (size_t)o, " 0x%llx", n->unsigned64BitValue());
+            bool ok = true;
+            if (OSString *s = OSDynamicCast(OSString, el))
+                ok = append(" \"%s\"", s->getCStringNoCopy() ? s->getCStringNoCopy() : "");
+            else if (OSNumber *n = OSDynamicCast(OSNumber, el))
+                ok = append(" 0x%llx", n->unsigned64BitValue());
             else if (IOACPIPlatformDevice *d = OSDynamicCast(IOACPIPlatformDevice, el))
-                o += snprintf(rv + o, len - (size_t)o, " acpi(%s,t%u)", d->getName() ? d->getName() : "?", (unsigned)d->getDeviceType());
-            else o += snprintf(rv + o, len - (size_t)o, " %s", el ? el->getMetaClass()->getClassName() : "null");
+                ok = append(" acpi(%s,t%u)", d->getName() ? d->getName() : "?", (unsigned)d->getDeviceType());
+            else
+                ok = append(" %s", el ? el->getMetaClass()->getClassName() : "null");
+            if (!ok) break;
         }
-        snprintf(rv + o, len - (size_t)o, "]");
+        size_t cur = strnlen(rv, len);
+        if (cur < len - 1) {
+            rv[cur] = ']';
+            rv[cur + 1] = '\0';
+        } else if (len >= 2) {
+            rv[len - 2] = ']';
+            rv[len - 1] = '\0';
+        }
         return;
     }
     snprintf(rv, len, "%s", res ? res->getMetaClass()->getClassName() : "none");
@@ -159,6 +186,11 @@ static IOReturn dsm(const char *path, const char *uuid, uint32_t rev, uint32_t f
     if (!parseUuid(uuid, u)) { lhLog("bad uuid %s", uuid); return kIOReturnBadArgument; }
     OSObject *args[4] = { OSData::withBytes(u, 16), OSNumber::withNumber(rev, 32), OSNumber::withNumber(func, 32),
                           OSData::withBytes(&arg, 4) };
+    if (!args[0] || !args[1] || !args[2] || !args[3]) {
+        lhLog("%s _DSM: arg allocation failed", path);
+        for (auto *a : args) OSSafeReleaseNULL(a);
+        return kIOReturnNoMemory;
+    }
     char name[48]; snprintf(name, sizeof name, "_DSM %.8s f%u a0x%x", uuid, func, arg);
     IOACPIPlatformDevice *dev = acpiDev(path);
     IOReturn r = kIOReturnNotFound;
@@ -263,16 +295,35 @@ using AcpiEvalObjFn = IOReturn (*)(IOACPIPlatformDevice *self, const char *objec
                                    OSObject **result, OSObject *params[],
                                    IOItemCount paramCount, IOOptionBits options);
 
-static constexpr size_t kAcpiEvalSlot  = 0x8c0 / sizeof(void *); // 280
-static constexpr size_t kAcpiVtEntries = 326;                    // exact IOACPIPlatformDevice vtable span
-static constexpr size_t kGetClientsSlot = 0x6a8 / sizeof(void *); // 213 (IOService::getClientIterator)
-static constexpr size_t kNvaVtEntries   = 351;                    // exact NVAccel vtable span (0xaf8 / 8)
+#if defined(KERNEL)
+static size_t lhAcpiEvalSlot()
+{
+    using Fn = IOReturn (IOACPIPlatformDevice::*)(const char *, OSObject **, OSObject **, IOItemCount, IOOptionBits);
+    Fn f = &IOACPIPlatformDevice::evaluateObject;
+    struct { uintptr_t ptr; ptrdiff_t adj; } pmf;
+    memcpy(&pmf, &f, sizeof(pmf));
+    return (pmf.ptr > 0) ? ((pmf.ptr - 1) / sizeof(void *)) : 280u;
+}
+static size_t lhGetClientsSlot()
+{
+    using Fn = OSIterator *(IOService::*)() const;
+    Fn f = &IOService::getClientIterator;
+    struct { uintptr_t ptr; ptrdiff_t adj; } pmf;
+    memcpy(&pmf, &f, sizeof(pmf));
+    return (pmf.ptr > 0) ? ((pmf.ptr - 1) / sizeof(void *)) : 213u;
+}
+#else
+static size_t lhAcpiEvalSlot()   { return 280u; }
+static size_t lhGetClientsSlot() { return 213u; }
+#endif
+static constexpr size_t kAcpiVtEntries = 326; // exact IOACPIPlatformDevice span (never read past __DATA_CONST)
+static constexpr size_t kNvaVtEntries  = 351; // exact NVAccel span (0xaf8 / 8; never read past __DATA_CONST)
 using GetClientIterFn = OSIterator *(*)(const IOService *self);
-static void *gHookedAcpiVt[340];
+static void *gHookedAcpiVt[512];
 static void **gOrigAcpiVt = nullptr;
 static AcpiEvalObjFn gOrigAcpiEval = nullptr;
 static IOACPIPlatformDevice *gHookedDevs[2] = {};
-static void *gHookedNvaVt[360];
+static void *gHookedNvaVt[512];
 static void **gOrigNvaVt = nullptr;
 static GetClientIterFn gOrigNvaGetClients = nullptr;
 static IOService *gHookedNva = nullptr;
@@ -334,7 +385,7 @@ static bool gRpBridgeValid = false;
 static constexpr uint16_t kSlotCtlHpMask  = 0x103fu; // DLLSCE | CCIE | HPIE | MRLSCE | PDCE | ABPE
 static constexpr uint16_t kSlotStatHpClr  = 0x011fu; // RW1C: DLLSC | CC | MRLSC | PDC | ABP
 
-static void maskRp01HotplugAndSaveBridge()
+static void maskRp01HotplugAndSaveBridgeLocked()
 {
     IOPCIDevice *rp = pciRp01();
     if (!rp) return;
@@ -366,6 +417,13 @@ static void maskRp01HotplugAndSaveBridge()
     rp->configWrite16(0x5a, kSlotStatHpClr);
     (void)rp->configRead16(0x5a);
     rp->release();
+}
+
+static void maskRp01HotplugAndSaveBridge()
+{
+    if (gRtd3Lock) IOLockLock(gRtd3Lock);
+    maskRp01HotplugAndSaveBridgeLocked();
+    if (gRtd3Lock) IOLockUnlock(gRtd3Lock);
 }
 
 static void restoreRp01BridgeAndClearSlotStat(IOPCIDevice *rp)
@@ -743,8 +801,19 @@ static void lhScheduleFbArm(uint32_t delayMs)
 static bool nvFbOpenedByWindowServer();
 static bool nvFbHasActiveDisplay();
 
+struct AtomicRunGuard {
+    int32_t *flag;
+    bool acquired;
+    explicit AtomicRunGuard(int32_t *f) : flag(f), acquired(__atomic_exchange_n(f, 1, __ATOMIC_ACQ_REL) == 0) {}
+    ~AtomicRunGuard() { if (acquired) __atomic_store_n(flag, 0, __ATOMIC_RELEASE); }
+};
+static int32_t gFbProbeRunning = 0;
+static int32_t gFbArmRunning = 0;
+
 static void fbProbeFire(thread_call_param_t, thread_call_param_t)
 {
+    AtomicRunGuard guard(&gFbProbeRunning);
+    if (!guard.acquired) return;
     if (gArmed && gRtd3State == 0) {
         lhKickNvrmHotplug("timer");
         const bool hasDisplay = nvFbHasActiveDisplay() ||
@@ -1110,17 +1179,25 @@ static bool lhRepublishWranglerGpu(const char *why, uint16_t overrideGpuId = 0)
         lhLog("wrangler(%s): GPU entry with live fbs not ready (gpuId=0x%x fbs=%u)", why, gpuId, fbCount);
         return false;
     }
-    if (!overrideGpuId && gLastWranglerRepublishAbs != 0) {
-        uint64_t nowAbs = mach_absolute_time();
-        uint64_t elapsedNs = 0;
-        absolutetime_to_nanoseconds(nowAbs - gLastWranglerRepublishAbs, &elapsedNs);
-        uint64_t elapsedMs = elapsedNs / 1000000ULL;
-        uint64_t cooldownMs = (fbCount == gLastWranglerRepublishFbs) ? 8000ULL : 3000ULL;
-        if (elapsedMs < cooldownMs) {
-            wrangler->release();
-            lhLog("wrangler(%s): cooldown active (%llu ms < %llu ms, fbs=%u), skipping duplicate republish",
-                  why, (unsigned long long)elapsedMs, (unsigned long long)cooldownMs, fbCount);
-            return false;
+    if (!overrideGpuId) {
+        uint64_t lastAbs = 0;
+        uint32_t lastFbs = 0;
+        if (gLock) IOLockLock(gLock);
+        lastAbs = gLastWranglerRepublishAbs;
+        lastFbs = gLastWranglerRepublishFbs;
+        if (gLock) IOLockUnlock(gLock);
+        if (lastAbs != 0) {
+            uint64_t nowAbs = mach_absolute_time();
+            uint64_t elapsedNs = 0;
+            absolutetime_to_nanoseconds(nowAbs - lastAbs, &elapsedNs);
+            uint64_t elapsedMs = elapsedNs / 1000000ULL;
+            uint64_t cooldownMs = (fbCount == lastFbs) ? 8000ULL : 3000ULL;
+            if (elapsedMs < cooldownMs) {
+                wrangler->release();
+                lhLog("wrangler(%s): cooldown active (%llu ms < %llu ms, fbs=%u), skipping duplicate republish",
+                      why, (unsigned long long)elapsedMs, (unsigned long long)cooldownMs, fbCount);
+                return false;
+            }
         }
     }
 
@@ -1175,8 +1252,10 @@ static bool lhRepublishWranglerGpu(const char *why, uint16_t overrideGpuId = 0)
     WranglerPubFn fnPub = (WranglerPubFn)pub0;
     WranglerEvtFn fnEvt = (WranglerEvtFn)evt0;
 
+    if (gLock) IOLockLock(gLock);
     gLastWranglerRepublishAbs = mach_absolute_time();
     gLastWranglerRepublishFbs = fbCount;
+    if (gLock) IOLockUnlock(gLock);
 
     uint8_t req[40] = {};
     *(uint16_t *)(req + 0) = gpuId;
@@ -1199,6 +1278,8 @@ static bool lhRepublishWranglerGpu(const char *why, uint16_t overrideGpuId = 0)
 
 static void fbArmFire(thread_call_param_t, thread_call_param_t)
 {
+    AtomicRunGuard guard(&gFbArmRunning);
+    if (!guard.acquired) return;
     if (!gArmed || gRtd3State != 0) {
         gFbArmRetries = 0;
         return;
@@ -1486,14 +1567,14 @@ static void restorePxsxConfig()
     }
     px->extendedConfigWrite32(0x3c, gPxsxStdSaved[0x3c / 4]);
 
-    if (gPxsxPcieOff) {
+    if (gPxsxPcieOff && (unsigned)gPxsxPcieOff + 0x2cu <= 256u) {
         uint16_t devCtlSaved  = (uint16_t)(gPxsxStdSaved[(gPxsxPcieOff + 0x08) / 4] & 0xffffu);
         uint16_t devCtl2Saved = (uint16_t)(gPxsxStdSaved[(gPxsxPcieOff + 0x28) / 4] & 0xffffu);
         px->extendedConfigWrite16(gPxsxPcieOff + 0x08, devCtlSaved);
         px->extendedConfigWrite16(gPxsxPcieOff + 0x28, devCtl2Saved);
     }
 
-    if (gPxsxMsiOff) {
+    if (gPxsxMsiOff && (unsigned)gPxsxMsiOff + 0x14u <= 256u) {
         uint16_t msiCtl = (uint16_t)(gPxsxStdSaved[gPxsxMsiOff / 4] >> 16);
         px->extendedConfigWrite32(gPxsxMsiOff + 0x04, gPxsxStdSaved[(gPxsxMsiOff + 0x04) / 4]);
         if (msiCtl & 0x0080u) {
@@ -1511,7 +1592,7 @@ static void restorePxsxConfig()
         px->extendedConfigWrite16(gPxsxMsiOff + 0x02, msiCtl);
     }
 
-    if (gPxsxMsixOff) {
+    if (gPxsxMsixOff && (unsigned)gPxsxMsixOff + 4u <= 256u) {
         uint16_t msixCtl = (uint16_t)(gPxsxStdSaved[gPxsxMsixOff / 4] >> 16);
         if (msixCtl & 0x8000u) {
             px->extendedConfigWrite16(gPxsxMsixOff + 0x02, msixCtl);
@@ -1590,13 +1671,13 @@ static void restoreNhdaConfig()
     nhda->extendedConfigWrite32(0x14, gNhdaStdSaved[0x14 / 4]);
     nhda->extendedConfigWrite32(0x3c, gNhdaStdSaved[0x3c / 4]);
     nhda->extendedConfigWrite8(0x4e, gNhdaSnoop4e);
-    if (gNhdaPcieOff) {
+    if (gNhdaPcieOff && (unsigned)gNhdaPcieOff + 0x2cu <= 256u) {
         uint16_t devCtl  = (uint16_t)(gNhdaStdSaved[(gNhdaPcieOff + 0x08) / 4] & 0xffffu);
         uint16_t devCtl2 = (uint16_t)(gNhdaStdSaved[(gNhdaPcieOff + 0x28) / 4] & 0xffffu);
         nhda->extendedConfigWrite16(gNhdaPcieOff + 0x08, devCtl);
         nhda->extendedConfigWrite16(gNhdaPcieOff + 0x28, devCtl2);
     }
-    if (gNhdaMsiOff) {
+    if (gNhdaMsiOff && (unsigned)gNhdaMsiOff + 0x14u <= 256u) {
         uint16_t msiCtl = (uint16_t)(gNhdaStdSaved[gNhdaMsiOff / 4] >> 16);
         nhda->extendedConfigWrite32(gNhdaMsiOff + 0x04, gNhdaStdSaved[(gNhdaMsiOff + 0x04) / 4]);
         if (msiCtl & 0x0080u) {
@@ -1637,7 +1718,7 @@ static IOReturn lhRtd3PowerOff()
         IOLockUnlock(gRtd3Lock);
         return kIOReturnBusy;
     }
-    maskRp01HotplugAndSaveBridge();
+    maskRp01HotplugAndSaveBridgeLocked();
     savePxsxConfig();
     notifyNhdaDriver(kLhMsgNhdaRtd3WillOff);
     saveNhdaConfig();
@@ -1660,14 +1741,21 @@ static IOReturn lhRtd3PowerOff()
         IOSleep(10);
         rOff = evalLog(kRP01A, "POFF", nullptr, 0);
     }
-    setLdis(true);
-    evalLog(kEC0, "GATY", nullptr, 0);
     if (rOff != kIOReturnSuccess) {
-        lhLog("RTD3 _OFF: POFF/MEJ0 returned 0x%x", (unsigned)rOff);
+        lhLog("RTD3 _OFF: POFF/MEJ0 returned 0x%x -> rolling back link to D0", (unsigned)rOff);
+        evalLog(kRP01A, "L23D", nullptr, 0);
+        if (IOPCIDevice *rp = pciRp01()) {
+            restoreRp01BridgeAndClearSlotStat(rp);
+            rp->release();
+        }
+        evalLog(kEC0, "GATY", nullptr, 0);
+        gRtd3State = 0;
         notifyNhdaDriver(kLhMsgNhdaRtd3DidOn);
         IOLockUnlock(gRtd3Lock);
         return rOff;
     }
+    setLdis(true);
+    evalLog(kEC0, "GATY", nullptr, 0);
     // Arm Lenovo PCH HDMI (_E02) & USB-C DP (_E03) hotplug GPEs while RTX 5070 is in 0W D3cold (ssdt17 PXP_._OFF)
     evalLog(kGZFD, "HTPL", nullptr, 0);
 
@@ -1931,16 +2019,18 @@ static int lhHookedNvrmRtd3ClientsActive(void *ctx)
 
 static uint32_t lhHookedNvrmRtd3Heads(void *ctx)
 {
-    if (gArmed && gRtd3Enable) {
-        // If WindowServer or another thread blocks inside nv_xnu_pm_enter() while NVRM is in D3cold
-        // (e.g. evicting an IOSurface backed by parked NVVidMemory), nv_rtd3_poll() wouldn't wake on
-        // filtered NVAccel clients alone. Wake the GPU once so gpuResume() clears gNvPmClosed.
+    const volatile uint8_t *pmClosed = gNvPmClosedPtr;
+    const volatile int64_t *pmWaited = gNvPmWaitedPtr;
+    NvrmRtd3HeadsFn origHeads = gOrigNvrmRtd3Heads;
+    if (gArmed) {
+        // Never gate wake paths on gRtd3Enable: clearing debug.legionhybrid_rtd3_enable while
+        // in D3cold must still allow S3-sleep wake and PM-gate deadlock recovery.
         if (gRtd3State == 3 && gWakeForSleep) {
             lhLog("RTD3 S3-sleep wake: waking dGPU D3cold -> D0 before NVRM suspend");
             return 1;
         }
-        if (gRtd3State == 3 && gNvPmClosedPtr && gNvPmWaitedPtr && *gNvPmClosedPtr) {
-            int64_t w = *gNvPmWaitedPtr;
+        if (gRtd3State == 3 && pmClosed && pmWaited && *pmClosed) {
+            int64_t w = *pmWaited;
             if (w != gLastNvPmWaited) {
                 if (gPmGateWakeLogged != w) {
                     gPmGateWakeLogged = w;
@@ -1949,12 +2039,12 @@ static uint32_t lhHookedNvrmRtd3Heads(void *ctx)
                 return 1;
             }
         }
-        if (!nvFbHasActiveDisplay()) {
+        if (gRtd3Enable && !nvFbHasActiveDisplay()) {
             // Ignore empty NVRMNVDAFramebuffer shell left in IORegistry after external monitor unplug.
             return 0;
         }
     }
-    return gOrigNvrmRtd3Heads ? gOrigNvrmRtd3Heads(ctx) : 0;
+    return origHeads ? origHeads(ctx) : 0;
 }
 
 struct NvrmLayout {
@@ -2119,10 +2209,13 @@ static void lhTryHookNvrmRtd3Heads()
     const uintptr_t *vt = *(const uintptr_t *const *)meta;
     if (!vt || !vt[0] || !vt[1] || !vt[17]) return;
 
+    static uintptr_t sNvrmFailVt0 = 0;
+    if (vt[0] == sNvrmFailVt0) return;
     NvrmResolved res = {};
     if (!lhResolveNvrmFast(vt, &res)) {
         if (!lhResolveNvrmDynamic(vt[0], &res)) {
-            lhLog("RTD3 NVRM rtd3Arm layout+dynamic scan mismatch");
+            sNvrmFailVt0 = vt[0];
+            lhLog("RTD3 NVRM rtd3Arm layout+dynamic scan mismatch (cached for vt0=0x%lx)", (unsigned long)vt[0]);
             return;
         }
         lhLog("RTD3 NVRM resolved via dynamic scan (arm=0x%lx pm=0x%lx)",
@@ -2212,21 +2305,28 @@ static void lhTryHookNvAccel()
     if (nva) nva->retain();
     it->release();
     if (!nva) return;
+    if (!nva->getMetaClass() || strcmp(nva->getMetaClass()->getClassName(), "NVAccel") != 0) {
+        lhLog("RTD3 NVAccel hook skipped: unexpected class %s",
+              nva->getMetaClass() ? nva->getMetaClass()->getClassName() : "null");
+        nva->release();
+        return;
+    }
 
+    const size_t clientsSlot = lhGetClientsSlot();
     void **vtNva = *(void ***)nva;
-    if (!vtNva || !vtNva[kGetClientsSlot]) {
+    if (!vtNva || clientsSlot >= kNvaVtEntries || !vtNva[clientsSlot]) {
         nva->release();
         return;
     }
     gOrigNvaVt = vtNva;
-    gOrigNvaGetClients = (GetClientIterFn)vtNva[kGetClientsSlot];
+    gOrigNvaGetClients = (GetClientIterFn)vtNva[clientsSlot];
     memcpy(gHookedNvaVt, vtNva, kNvaVtEntries * sizeof(void *));
-    gHookedNvaVt[kGetClientsSlot] = (void *)&lhHookedNvaGetClients;
+    gHookedNvaVt[clientsSlot] = (void *)&lhHookedNvaGetClients;
     *(void ***)nva = gHookedNvaVt;
     gHookedNva = nva; // retained for clean restore on _stop
     gNvaHooked = 1;
     maskRp01HotplugAndSaveBridge();
-    lhLog("RTD3 NVAccel dummy-client filter hooked (slot 0x%zx)", kGetClientsSlot * sizeof(void *));
+    lhLog("RTD3 NVAccel dummy-client filter hooked (slot 0x%zx)", clientsSlot * sizeof(void *));
     IOLog("LegionHybrid: RTD3 NVAccel dummy-client filter armed\n");
 }
 
@@ -2250,25 +2350,27 @@ static void lhTryInstallRtd3Hook()
         if (rp01) rp01->release();
         return;
     }
+    const size_t acpiEvalSlot = lhAcpiEvalSlot();
     void **vtPc = *(void ***)pc00;
     void **vtRp = *(void ***)rp01;
-    if (!vtPc || vtPc != vtRp || !vtPc[kAcpiEvalSlot]) {
-        lhLog("RTD3 hook skipped: unexpected vtable (%p vs %p)", vtPc, vtRp);
+    if (!pc00->metaCast("IOACPIPlatformDevice") || !rp01->metaCast("IOACPIPlatformDevice") ||
+        !vtPc || vtPc != vtRp || acpiEvalSlot >= kAcpiVtEntries || !vtPc[acpiEvalSlot]) {
+        lhLog("RTD3 hook skipped: unexpected vtable (%p vs %p, slot=%zu)", vtPc, vtRp, acpiEvalSlot);
         pc00->release();
         rp01->release();
         return;
     }
     gOrigAcpiVt = vtPc;
-    gOrigAcpiEval = (AcpiEvalObjFn)vtPc[kAcpiEvalSlot];
+    gOrigAcpiEval = (AcpiEvalObjFn)vtPc[acpiEvalSlot];
     memcpy(gHookedAcpiVt, vtPc, kAcpiVtEntries * sizeof(void *));
-    gHookedAcpiVt[kAcpiEvalSlot] = (void *)&lhHookedEvaluateObject;
+    gHookedAcpiVt[acpiEvalSlot] = (void *)&lhHookedEvaluateObject;
 
     *(void ***)pc00 = gHookedAcpiVt;
     *(void ***)rp01 = gHookedAcpiVt;
     gHookedDevs[0] = pc00; // retained for clean restore on _stop
     gHookedDevs[1] = rp01;
     gRtd3Hooked = 1;
-    lhLog("RTD3 ACPI bridge hooked on PC00 & RP01 (slot 0x%zx)", kAcpiEvalSlot * sizeof(void *));
+    lhLog("RTD3 ACPI bridge hooked on PC00 & RP01 (slot 0x%zx)", acpiEvalSlot * sizeof(void *));
     IOLog("LegionHybrid: RTD3 0W ACPI bridge armed on PC00 & RP01\n");
 }
 
@@ -2778,8 +2880,19 @@ static void command(char *cmd)
     }
     if (!strcmp(tok[0], "eval") && nt >= 3) {
         OSObject *args[8] = {}; IOItemCount na = 0;
-        for (int i = 3; i < nt && na < 8; i++) args[na++] = OSNumber::withNumber(strtouq(tok[i], nullptr, 0), 64);
-        uint64_t a0 = na ? OSDynamicCast(OSNumber, args[0])->unsigned64BitValue() : 0;
+        bool oom = false;
+        for (int i = 3; i < nt && na < 8; i++) {
+            OSNumber *n = OSNumber::withNumber(strtouq(tok[i], nullptr, 0), 64);
+            if (!n) { oom = true; break; }
+            args[na++] = n;
+        }
+        if (oom) {
+            lhLog("eval: arg allocation failed");
+            for (IOItemCount i = 0; i < na; i++) OSSafeReleaseNULL(args[i]);
+            return;
+        }
+        OSNumber *n0 = na ? OSDynamicCast(OSNumber, args[0]) : nullptr;
+        uint64_t a0 = n0 ? n0->unsigned64BitValue() : 0;
         if (!gArmed && !readOnly(tok[2], na, a0)) lhLog("refused: %s can change state; boot with legionhybrid=arm", tok[2]);
         else evalLog(tok[1], tok[2], args, na);
         for (IOItemCount i = 0; i < na; i++) OSSafeReleaseNULL(args[i]);
@@ -2850,7 +2963,7 @@ SYSCTL_PROC(_debug, OID_AUTO, legionhybrid_tbl, CTLTYPE_OPAQUE | CTLFLAG_RD | CT
             "LegionHybrid raw SSDT dump");
 SYSCTL_PROC(_debug, OID_AUTO, legionhybrid_edgp, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, lh_edgp_sysctl, "I",
             "1 when ACPI GZFD.EDGP sees external display attached, 0 when detached, -1 unknown");
-SYSCTL_INT(_debug, OID_AUTO, legionhybrid_armed, CTLFLAG_RD | CTLFLAG_LOCKED, (int *)&gArmed, 0, "1 when state-changing commands are allowed");
+SYSCTL_INT(_debug, OID_AUTO, legionhybrid_armed, CTLFLAG_RD | CTLFLAG_LOCKED, &gArmed, 0, "1 when state-changing commands are allowed");
 SYSCTL_INT(_debug, OID_AUTO, legionhybrid_rtd3_enable, CTLFLAG_RW | CTLFLAG_LOCKED, &gRtd3Enable, 0, "1 = allow RTD3 D3cold 0W transitions");
 SYSCTL_INT(_debug, OID_AUTO, legionhybrid_rtd3_hooked, CTLFLAG_RD | CTLFLAG_LOCKED, &gRtd3Hooked, 0, "1 = RTD3 ACPI _OFF/_ON bridge active");
 SYSCTL_INT(_debug, OID_AUTO, legionhybrid_rtd3_state, CTLFLAG_RD | CTLFLAG_LOCKED, &gRtd3State, 0, "0 = D0 active, 3 = D3cold (0W)");
@@ -2920,7 +3033,7 @@ static IOReturn lhSleepWakeHandler(void *, void *, UInt32 messageType, IOService
 {
     if (!gArmed) return kIOReturnSuccess;
     if (messageType == kIOMessageSystemWillSleep) {
-        if (gRtd3Enable && gRtd3State == 3) {
+        if (gRtd3State == 3) {
             gWakeForSleep = true;
             lhLog("pm: WillSleep with rtd3_state=D3 -> waiting for D0");
             for (int i = 0; i < 70 && gRtd3State == 3; i++) IOSleep(50);
@@ -2932,8 +3045,10 @@ static IOReturn lhSleepWakeHandler(void *, void *, UInt32 messageType, IOService
         if (gNvPmWaitedPtr) gLastNvPmWaited = *gNvPmWaitedPtr;
         gPmGateWakeLogged = -1;
         // BIOS S3 resume re-enables RP01 slotctl (0x1029) & shared GSI 16 hotpInt; re-mask immediately.
+        if (gRtd3Lock) IOLockLock(gRtd3Lock);
         gRpIrqDisabled = false;
-        maskRp01HotplugAndSaveBridge();
+        maskRp01HotplugAndSaveBridgeLocked();
+        if (gRtd3Lock) IOLockUnlock(gRtd3Lock);
         evalLog(kEC0, "GATY", nullptr, 0);
         if (gRtd3State == 0) {
             gNeedsWakeReflip = true;
@@ -2945,44 +3060,67 @@ static IOReturn lhSleepWakeHandler(void *, void *, UInt32 messageType, IOService
     return kIOReturnSuccess;
 }
 
+static void lhCleanupStartResources()
+{
+    if (gWatch) { thread_call_free(gWatch); gWatch = nullptr; }
+    if (gFbArmCall) { thread_call_free(gFbArmCall); gFbArmCall = nullptr; }
+    if (gFbProbeCall) { thread_call_free(gFbProbeCall); gFbProbeCall = nullptr; }
+    if (gHpdNotifyCall) { thread_call_free(gHpdNotifyCall); gHpdNotifyCall = nullptr; }
+    OSSafeReleaseNULL(gEmptyClients);
+    if (gLogLock) { IOLockFree(gLogLock); gLogLock = nullptr; }
+    if (gRtd3Lock) { IOLockFree(gRtd3Lock); gRtd3Lock = nullptr; }
+    if (gLock) { IOLockFree(gLock); gLock = nullptr; }
+}
+
 extern "C" kern_return_t _start(kmod_info_t *, void *)
 {
     char v[8] = {};
     gLock = IOLockAlloc();
     gRtd3Lock = IOLockAlloc();
     gLogLock = IOLockAlloc();
-    if (!gLock || !gRtd3Lock || !gLogLock) return KERN_FAILURE;
-    gArmed = PE_parse_boot_argn("legionhybrid", v, sizeof v) && !strncmp(v, "arm", 3);
+    if (!gLock || !gRtd3Lock || !gLogLock) { lhCleanupStartResources(); return KERN_FAILURE; }
+    gArmed = (PE_parse_boot_argn("legionhybrid", v, sizeof v) && !strncmp(v, "arm", 3)) ? 1 : 0;
     int rtd3Val = 0;
     gRtd3BootArg = (PE_parse_boot_argn("nvrtd3", &rtd3Val, sizeof rtd3Val) && rtd3Val == 1) ? 1 : 0;
-    gHpdNotifyCall = thread_call_allocate(hpdNotifyFire, nullptr);
-    gFbProbeCall = thread_call_allocate(fbProbeFire, nullptr);
-    gFbArmCall = thread_call_allocate(fbArmFire, nullptr);
+    gHpdNotifyCall = thread_call_allocate_with_options(hpdNotifyFire, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+    gFbProbeCall = thread_call_allocate_with_options(fbProbeFire, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+    gFbArmCall = thread_call_allocate_with_options(fbArmFire, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
     gEmptyClients = OSArray::withCapacity(0);
-    if (!gEmptyClients) return KERN_FAILURE;
+    if (!gHpdNotifyCall || !gFbProbeCall || !gFbArmCall || !gEmptyClients) {
+        lhCleanupStartResources();
+        return KERN_FAILURE;
+    }
     lhRegister();
-    if ((gWatch = thread_call_allocate(watchFire, nullptr)) != nullptr) {
+    if ((gWatch = thread_call_allocate_with_options(watchFire, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE)) != nullptr) {
         gWatchLeft = 600;
         thread_call_enter(gWatch);
     }
-    lhLog("LegionHybrid 0.4.5 loaded, %s (nvrtd3=%d)", gArmed ? "ARMED" : "read-only", gRtd3BootArg);
+    lhLog("LegionHybrid 0.4.7 loaded, %s (nvrtd3=%d)", gArmed ? "ARMED" : "read-only", gRtd3BootArg);
     return KERN_SUCCESS;
 }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)
 {
     lhUnregister();
     if (gSleepWakeNote) { gSleepWakeNote->remove(); gSleepWakeNote = nullptr; }
+    // Remove all notifiers and hooks BEFORE cancelling/freeing thread calls so callbacks
+    // cannot enter a freed thread_call_t.
+    if (gLock) {
+        IOLockLock(gLock);
+        lhUninstallRtd3Hook();
+        IOLockUnlock(gLock);
+    }
+    if (gRtd3Lock) {
+        IOLockLock(gRtd3Lock);
+        IOLockUnlock(gRtd3Lock);
+    }
     if (gWatch) { gWatchLeft = 0; thread_call_cancel_wait(gWatch); thread_call_free(gWatch); gWatch = nullptr; }
     if (gHpdNotifyCall) { thread_call_cancel_wait(gHpdNotifyCall); thread_call_free(gHpdNotifyCall); gHpdNotifyCall = nullptr; }
     if (gFbProbeCall) { gFbProbeLeft = 0; thread_call_cancel_wait(gFbProbeCall); thread_call_free(gFbProbeCall); gFbProbeCall = nullptr; }
     if (gFbArmCall) { thread_call_cancel_wait(gFbArmCall); thread_call_free(gFbArmCall); gFbArmCall = nullptr; }
-    IOLockLock(gLock);
-    lhUninstallRtd3Hook();
     OSSafeReleaseNULL(gEmptyClients);
-    IOLockUnlock(gLock);
-    IOLockFree(gLogLock);
-    IOLockFree(gRtd3Lock);
-    IOLockFree(gLock);
+    if (gLogLock) { IOLockFree(gLogLock); gLogLock = nullptr; }
+    if (gRtd3Lock) { IOLockFree(gRtd3Lock); gRtd3Lock = nullptr; }
+    if (gLock) { IOLockFree(gLock); gLock = nullptr; }
     return KERN_SUCCESS;
 }
 

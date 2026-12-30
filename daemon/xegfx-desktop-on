@@ -8,11 +8,15 @@ set -euo pipefail
 RUNS_DIR="${XEGFX_RUNS_DIR:-/Library/XeGfx/desktop/runs}"
 LOGDIR="$RUNS_DIR/$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$LOGDIR"
+ls -1dt "$RUNS_DIR"/*/ 2>/dev/null | tail -n +11 | xargs rm -rf 2>/dev/null || true
 exec > >(tee "$LOGDIR/desktop-on.log") 2>&1
 
+ALLOW_RESTORED=0
 allow_backup=""
 [ -f /Library/GPUBundles/nvmtl-allow.txt ] && allow_backup=$(cat /Library/GPUBundles/nvmtl-allow.txt 2>/dev/null || true)
 restore_allow() {
+  [ "$ALLOW_RESTORED" -eq 1 ] && return 0
+  ALLOW_RESTORED=1
   if [ -n "$allow_backup" ] && ! printf '%s' "$allow_backup" | grep -q '# staging'; then
     printf '%s\n' "$allow_backup" > /Library/GPUBundles/nvmtl-allow.txt
   else
@@ -20,6 +24,13 @@ restore_allow() {
   fi
   chmod 644 /Library/GPUBundles/nvmtl-allow.txt
 }
+on_exit() {
+  local rc=$?
+  if [ "$rc" -ne 0 ]; then
+    restore_allow 2>/dev/null || true
+  fi
+}
+trap on_exit EXIT
 
 die() {
   restore_allow 2>/dev/null || true

@@ -10,7 +10,7 @@
 
 ## 仓库结构
 
-- `kext/`（`com.kslengyu.LegionHybrid`，**0.4.3**）：`EC REJF(2)` / `RP01` `LDIS` 预检、`PON_`/`L23D` 上电及 2.0 秒 `DLLA` 回滚、`RP01.MEJ0()` 下电（`EC0.GATY=0` + `DL23` + `POFF`）、`GZFD` `0xe3`/`0xe7` 通知过滤、S3 `registerPrioritySleepWakeInterest` 睡前唤醒与醒后 `RP01` 中断重屏蔽、PCI 重枚举、运行时 AuxKC `__TEXT,__text` 掩码特征扫描定位 `NVRM`/`NVRMFB` 函数（`scantest` `7/7`，3 ms）、`NVAccel::getClientIterator()` 哑客户端过滤、`nv_xnu_pm_enter` 门控唤醒，以及 `NHDA@0,1`（`10de:22eb`）64 dword PCI/MSI/PCIe 保存恢复与 `IOService::message()` RTD3 通知（`0xe0004c40` / `0xe0004c41`，支持 `nhdamsg off|on`）。
+- `kext/`（`com.kslengyu.LegionHybrid`，**0.4.7**）：`EC REJF(2)` / `RP01` `LDIS` 预检、`PON_`/`L23D` 上电及 2.0 秒 `DLLA` 回滚、`RP01.MEJ0()` 下电（`EC0.GATY=0` + `DL23` + `POFF`）、`GZFD` `0xe3`/`0xe7` 通知过滤、S3 `registerPrioritySleepWakeInterest` 睡前唤醒与醒后 `RP01` 中断重屏蔽、PCI 重枚举、运行时 AuxKC `__TEXT,__text` 掩码特征扫描定位 `NVRM`/`NVRMFB` 函数（`scantest` `7/7`，3 ms）、`NVAccel::getClientIterator()` 哑客户端过滤、`nv_xnu_pm_enter` 门控唤醒，以及 `NHDA@0,1`（`10de:22eb`）64 dword PCI/MSI/PCIe 保存恢复与 `IOService::message()` RTD3 通知（`0xe0004c40` / `0xe0004c41`，支持 `nhdamsg off|on`）。
 - `daemon/`（`com.kslengyu.legionhybrid.*`）：**xegfx-displayd.m**、**legion-dgpu**、**xegfx-desktop-on**、**sleep-tune.sh**（`/usr/local/bin/legion-sleep-tune`）、**autostart-boot.sh**、**shutdown-quiesce.sh**、LaunchDaemon plist，以及 **install.sh** / **uninstall.sh**。
 - `patches/`：**nullmoth_341_hybrid_plugin.patch**（面向 NullMoth **v3.4.1** `plugin/` 的双显/RTD3/热插拔/`NVMTL_GPU` 分流补丁）、**hybrid_plugin_wip.patch**（`WTLIntelGfx` `plugin/` 补丁）与 **nvencvt_pci_class_rtd3.patch**（`mickys/nvenc` 的 PCI `class-code` 过滤与 `rm_open()` 唤醒补丁）。
 
@@ -78,6 +78,6 @@ sudo legion-sleep-tune rollback --efi /Volumes/1401/EFI/OC/config.plist
 - NullMoth Systems（[nullmoth/nvidia-macos-driver](https://github.com/nullmoth/nvidia-macos-driver)）：`NVRM`、`NVRMFB`、`NVAccel`、`NVRMAGDC` 与 `NVMTLDriver`（`PolyForm-Noncommercial-1.0.0`）。
 - `mickys`（`mickys/nvenc`）：**patches/nvencvt_pci_class_rtd3.patch** 所修编码/解码器上游仓库（`MIT`）。
 - `Game-5040`（[Game-5040/s0ix-sleep-macos](https://github.com/Game-5040/s0ix-sleep-macos)）：`CoreRCPlugin`、`DarkWake Linger Duration`、`iognotifyto` 与 `NVRM_FLUSH_TIMEOUT_MS` 睡眠参数参考（`MIT`）。
-- `KSLengYu`：**LegionHybrid 0.4.3** 安全护栏与 RTD3 Hook、**xegfx-displayd**、开关机守护及 **legion-dgpu**。
+- `KSLengYu`：**LegionHybrid 0.4.7** 安全护栏与 RTD3 Hook、**xegfx-displayd**、开关机守护及 **legion-dgpu**。
 
 本仓库代码按 `BSD-2-Clause` 授权（见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)）。将 **patches/nullmoth_341_hybrid_plugin.patch** 或 **patches/hybrid_plugin_wip.patch** 合入 `plugin/` 后的插件源码与产物仍受 `PolyForm-Noncommercial-1.0.0` 约束。

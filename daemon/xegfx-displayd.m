@@ -28,6 +28,7 @@
 #import <IOKit/ps/IOPSKeys.h>
 #include <sys/sysctl.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 #include <dlfcn.h>
 #include <signal.h>
 #include <unistd.h>
@@ -40,8 +41,17 @@ static const char *kLogPath        = "/Users/Shared/legion-diag/xegfx-displayd.l
 static const char *kIdleCfgPath    = "/Library/XeGfx/desktop/oled-idle-sec";
 static const char *kClamshellOff   = "/Library/XeGfx/desktop/clamshell-off";
 static const char *kRtd3OnPath     = "/Library/XeGfx/desktop/rtd3-on";
+static const char *kBlankStatePath = "/Library/XeGfx/desktop/.blank-state";
 static const char *kSidecarFlag    = "/tmp/xegfx-sidecar-on";
 static const char *kWsPlistPath    = "/Library/Preferences/com.apple.windowserver.plist";
+
+static double monotonic_now(void) {
+    struct timespec ts = {0, 0};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+    }
+    return CFAbsoluteTimeGetCurrent();
+}
 
 typedef struct {
     CGDirectDisplayID displayID;
@@ -69,8 +79,8 @@ static int  g_last_ext_connected = -1;
 static int64_t g_last_iop_ok = 0;
 static int64_t g_arm_check_fail_base = -1;
 static bool g_prev_virtual_present = false;
-static CFAbsoluteTime g_last_topo_change = 0.0;
-static CFAbsoluteTime g_virtual_left_at = 0.0;
+static double g_last_topo_change = 0.0;
+static double g_virtual_left_at = 0.0;
 static bool g_pending_avc_cleanup = false;
 static int g_last_hpd_seq = -1;
 static int g_last_ec_epp_seq = -1;
@@ -78,20 +88,41 @@ static int g_last_ec_fb_mode = -1;
 static int g_last_ec_fb_ac = -1;
 static int g_last_ec_fb_wakes = -1;
 static io_connect_t g_rtd3_wake_conn = IO_OBJECT_NULL;
-static CFAbsoluteTime g_rtd3_wake_started = 0.0;
-static CFAbsoluteTime g_rtd3_wake_until = 0.0;
+static double g_rtd3_wake_started = 0.0;
+static double g_rtd3_wake_until = 0.0;
 static bool g_rtd3_fbprobed = false;
-static CFAbsoluteTime g_wedged_since = 0.0;
-static CFAbsoluteTime g_last_recover_at = 0.0;
+static double g_wedged_since = 0.0;
+static double g_last_recover_at = 0.0;
 static uint32_t g_last_phys_sig = 0;
 static uid_t g_last_gui_uid = (uid_t)-1;
 static bool g_boot_preset_done = false;
-static CFAbsoluteTime g_wall_mismatch_since = 0.0;
-static CFAbsoluteTime g_wall_mismatch_last_heal = 0.0;
+static double g_wall_mismatch_since = 0.0;
+static double g_wall_mismatch_last_heal = 0.0;
+static double g_wall_check_until = 0.0;
 static int g_wall_mismatch_heals = 0;
+static int g_saved_evict_idx = 0;
+static double g_last_reexec_at = 0.0;
+static int g_reexec_streak = 0;
+static int g_any_null_streak = 0;
+static double g_healthy_since = 0.0;
+static double g_guard_epoch_topo = -1.0;
+static int g_guard_epoch_attempts = 0;
+static double g_clamshell_reenable_next_at = 0.0;
+static double g_clamshell_reenable_backoff = 1.0;
+static double g_clamshell_disable_next_at = 0.0;
+static double g_clamshell_disable_backoff = 1.0;
+static bool g_power_source_dirty = true;
+static double g_last_power_check_at = 0.0;
+static int g_cached_idle_limit = -1;
+static double g_cached_idle_checked_at = 0.0;
+static time_t g_cached_idle_mtime = 0;
+static int g_dlog_writes = 0;
 static dispatch_source_t g_timer = nil;
+static dispatch_source_t g_ws_proc_src = nil;
+static dispatch_source_t g_reconfig_timer = nil;
+static CFRunLoopSourceRef g_ps_notify_src = NULL;
 static uint64_t g_timer_ms = 1500;
-static CFAbsoluteTime g_burst_until = 0.0;
+static double g_burst_until = 0.0;
 static bool g_event_kick_queued = false;
 static IONotificationPortRef g_notify_port = NULL;
 static io_object_t g_res_interest = IO_OBJECT_NULL;
@@ -103,13 +134,28 @@ static io_connect_t g_pm_root_port = IO_OBJECT_NULL;
 static IONotificationPortRef g_pm_notify_port = NULL;
 static io_object_t g_pm_notifier = IO_OBJECT_NULL;
 static bool g_system_sleeping = false;
-static CFAbsoluteTime g_sleep_wake_grace_until = 0.0;
+static double g_sleep_wake_grace_until = 0.0;
+
+static void trim_log_once(void);
 
 static void dlog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void dlog(const char *fmt, ...) {
     mkdir("/Users/Shared/legion-diag", 0755);
-    FILE *f = fopen(kLogPath, "a");
-    if (!f) return;
+    int fd = open(kLogPath, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0644);
+    if (fd < 0) return;
+    struct stat st = {};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return;
+    }
+    if ((++g_dlog_writes % 200) == 0 && st.st_size > 512 * 1024) {
+        close(fd);
+        trim_log_once();
+        fd = open(kLogPath, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0644);
+        if (fd < 0) return;
+    }
+    FILE *f = fdopen(fd, "a");
+    if (!f) { close(fd); return; }
     time_t now = time(NULL);
     struct tm tm;
     char ts[32] = "";
@@ -124,6 +170,8 @@ static void dlog(const char *fmt, ...) {
 }
 
 static void trim_log_once(void) {
+    struct stat lst;
+    if (lstat(kLogPath, &lst) != 0 || !S_ISREG(lst.st_mode)) return;
     NSString *s = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:kLogPath]
                                             encoding:NSUTF8StringEncoding error:nil];
     if (!s) return;
@@ -170,6 +218,10 @@ static bool sys_set_str(const char *name, const char *val) {
 }
 
 static long boot_age_sec(void) {
+    struct timespec ts = {0, 0};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0 && ts.tv_sec >= 0) {
+        return (long)ts.tv_sec;
+    }
     struct timeval tv = {0, 0};
     size_t sz = sizeof(tv);
     int mib[2] = {CTL_KERN, KERN_BOOTTIME};
@@ -204,7 +256,7 @@ static pid_t find_proc_pid(const char *comm, uid_t uid_filter) {
 }
 
 static pid_t find_windowserver_pid(void) {
-    return find_proc_pid("WindowServer", (uid_t)-1);
+    return find_proc_pid("WindowServer", (uid_t)88);
 }
 
 static bool nv_fb_has_child_class(io_service_t fb, const char *className) {
@@ -302,7 +354,7 @@ static bool ioreg_has_physical_display(uint32_t vendor, uint32_t model) {
     if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IODisplayConnect"), &it) != KERN_SUCCESS)
         return false;
     bool found = false;
-    for (io_service_t conn; (conn = IOIteratorNext(it)) && !found; IOObjectRelease(conn)) {
+    for (io_service_t conn; !found && (conn = IOIteratorNext(it)); IOObjectRelease(conn)) {
         io_iterator_t cit = IO_OBJECT_NULL;
         if (IORegistryEntryGetChildIterator(conn, kIOServicePlane, &cit) == KERN_SUCCESS) {
             for (io_service_t disp; (disp = IOIteratorNext(cit)); IOObjectRelease(disp)) {
@@ -334,10 +386,11 @@ static bool is_virtual_display(CGDirectDisplayID d) {
     uint32_t model  = CGDisplayModelNumber(d);
     if (vendor == 0x6161706cu && model == 0x69506164u) return true; /* 'aapl' / 'iPad' Sidecar */
     if (vendor == 0x756e6b6eu) return false; /* 'unkn' offline-transition placeholder */
-    if (ioreg_has_physical_display(vendor, model)) return false;
+    if (vendor == 0x756e6b6eu) return false; /* 'unkn' offline-transition placeholder */
     /* Standard 15-bit EISA/PNP EDID manufacturer IDs (1..0xFFFF) belong to physical monitors,
        not Sidecar/AirPlay/virtual displays (which use 4CC vendors like 'aapl' or 0). */
     if (vendor > 0 && vendor <= 0xFFFFu) return false;
+    if (ioreg_has_physical_display(vendor, model)) return false;
     for (int i = 0; i < 8; i++) {
         if (g_saved[i].valid && !g_saved[i].isBuiltin &&
             g_saved[i].vendor == vendor && g_saved[i].model == model) {
@@ -389,7 +442,21 @@ static SavedMode *find_or_alloc_saved(CGDirectDisplayID d, uint32_t vendor, uint
             return &g_saved[i];
         }
     }
-    return NULL;
+    /* Evict oldest external slot (round-robin) when all 8 slots are occupied */
+    int victim = -1;
+    for (int k = 0; k < 8; k++) {
+        int idx = (g_saved_evict_idx + k) % 8;
+        if (!g_saved[idx].isBuiltin) { victim = idx; break; }
+    }
+    if (victim < 0) victim = g_saved_evict_idx % 8;
+    g_saved_evict_idx = (victim + 1) % 8;
+    memset(&g_saved[victim], 0, sizeof(g_saved[victim]));
+    g_saved[victim].displayID = d;
+    g_saved[victim].vendor = vendor;
+    g_saved[victim].model = model;
+    g_saved[victim].isBuiltin = builtin;
+    g_saved[victim].valid = true;
+    return &g_saved[victim];
 }
 
 static CGDisplayModeRef copy_best_matching_mode(CGDirectDisplayID d, size_t wantW, size_t wantH,
@@ -507,6 +574,43 @@ static bool invoke_set_display_enabled(CGDirectDisplayID did, bool enable) {
     return (rc == 0);
 }
 
+static void persist_blank_state_file(void) {
+    if (!g_blanked_by_daemon && !g_saved_xeflip_on_blank && !g_clamshell_disabled) {
+        unlink(kBlankStatePath);
+        return;
+    }
+    int fd = open(kBlankStatePath, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    if (fd < 0) return;
+    char sbuf[64];
+    int n = snprintf(sbuf, sizeof(sbuf), "%d:%d:%d:%u\n",
+                     g_blanked_by_daemon ? 1 : 0,
+                     g_saved_xeflip_on_blank ? 1 : 0,
+                     g_clamshell_disabled ? 1 : 0,
+                     (unsigned)g_clamshell_builtin_id);
+    if (n > 0) (void)write(fd, sbuf, (size_t)n);
+    close(fd);
+}
+
+static bool safe_create_flag_file(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) == 0) {
+        if (!S_ISREG(st.st_mode) || st.st_uid != geteuid()) {
+            unlink(path);
+        } else {
+            return true;
+        }
+    }
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0644);
+    if (fd >= 0) {
+        close(fd);
+        return true;
+    }
+    if (errno == EEXIST && lstat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid()) {
+        return true;
+    }
+    return false;
+}
+
 static void serialize_state_to_env(void) {
     char buf[1024];
     size_t off = 0;
@@ -529,8 +633,9 @@ static void serialize_state_to_env(void) {
     if (off > 0) setenv("XEGFX_SAVED_MODES", buf, 1);
     else unsetenv("XEGFX_SAVED_MODES");
 
+    double now = monotonic_now();
     if (g_last_topo_change > 0.0) {
-        double rem = 6.0 - (CFAbsoluteTimeGetCurrent() - g_last_topo_change);
+        double rem = 6.0 - (now - g_last_topo_change);
         if (rem > 0.0) {
             char rbuf[32];
             snprintf(rbuf, sizeof(rbuf), "%.2f", rem > 6.0 ? 6.0 : rem);
@@ -541,6 +646,26 @@ static void serialize_state_to_env(void) {
     } else {
         unsetenv("XEGFX_TOPO_GUARD_REM");
     }
+
+    char bbuf[64];
+    snprintf(bbuf, sizeof(bbuf), "%d:%d:%d:%u",
+             g_blanked_by_daemon ? 1 : 0,
+             g_saved_xeflip_on_blank ? 1 : 0,
+             g_clamshell_disabled ? 1 : 0,
+             (unsigned)g_clamshell_builtin_id);
+    setenv("XEGFX_BLANK_STATE", bbuf, 1);
+    persist_blank_state_file();
+
+    if (g_last_reexec_at > 0.0) {
+        char tsbuf[32];
+        snprintf(tsbuf, sizeof(tsbuf), "%.3f", g_last_reexec_at);
+        setenv("XEGFX_LAST_REEXEC", tsbuf, 1);
+    } else {
+        unsetenv("XEGFX_LAST_REEXEC");
+    }
+    char skbuf[16];
+    snprintf(skbuf, sizeof(skbuf), "%d", g_reexec_streak);
+    setenv("XEGFX_REEXEC_STREAK", skbuf, 1);
 }
 
 static void restore_state_from_env(void) {
@@ -579,10 +704,44 @@ static void restore_state_from_env(void) {
         double rem = strtod(remEnv, NULL);
         if (rem > 0.0) {
             if (rem > 6.0) rem = 6.0;
-            g_last_topo_change = CFAbsoluteTimeGetCurrent() - (6.0 - rem);
+            g_last_topo_change = monotonic_now() - (6.0 - rem);
         }
         unsetenv("XEGFX_TOPO_GUARD_REM");
     }
+
+    const char *blankEnv = getenv("XEGFX_BLANK_STATE");
+    char fbuf[64] = "";
+    if (!blankEnv || blankEnv[0] == '\0') {
+        FILE *bf = fopen(kBlankStatePath, "r");
+        if (bf) {
+            if (fgets(fbuf, sizeof(fbuf), bf)) blankEnv = fbuf;
+            fclose(bf);
+        }
+    }
+    if (blankEnv && blankEnv[0] != '\0') {
+        int b = 0, sx = 0, cd = 0;
+        unsigned int bid = 0;
+        if (sscanf(blankEnv, "%d:%d:%d:%u", &b, &sx, &cd, &bid) == 4) {
+            g_blanked_by_daemon = (b != 0);
+            g_saved_xeflip_on_blank = (sx != 0);
+            g_clamshell_disabled = (cd != 0);
+            g_clamshell_builtin_id = (CGDirectDisplayID)bid;
+        }
+        unsetenv("XEGFX_BLANK_STATE");
+    }
+
+    const char *lrEnv = getenv("XEGFX_LAST_REEXEC");
+    if (lrEnv && lrEnv[0] != '\0') {
+        g_last_reexec_at = strtod(lrEnv, NULL);
+        unsetenv("XEGFX_LAST_REEXEC");
+    }
+    const char *skEnv = getenv("XEGFX_REEXEC_STREAK");
+    if (skEnv && skEnv[0] != '\0') {
+        g_reexec_streak = atoi(skEnv);
+        if (g_reexec_streak < 0) g_reexec_streak = 0;
+        unsetenv("XEGFX_REEXEC_STREAK");
+    }
+    g_wall_check_until = monotonic_now() + 15.0;
 }
 
 __attribute__((noreturn))
@@ -591,6 +750,8 @@ static void reexec_daemon(void) {
         IOServiceClose(g_rtd3_wake_conn);
         g_rtd3_wake_conn = IO_OBJECT_NULL;
     }
+    g_last_reexec_at = monotonic_now();
+    g_reexec_streak++;
     serialize_state_to_env();
     execv("/Library/XeGfx/desktop/xegfx-displayd", g_orig_argv);
     execv(g_orig_argv[0], g_orig_argv);
@@ -806,7 +967,7 @@ static void check_display_modes(bool fromCallback) {
     uint32_t count = 0;
     CGError listErr = CGGetActiveDisplayList(12, ids, &count);
     if (listErr != kCGErrorSuccess || count == 0) {
-        if (g_system_sleeping || CFAbsoluteTimeGetCurrent() < g_sleep_wake_grace_until ||
+        if (g_system_sleeping || monotonic_now() < g_sleep_wake_grace_until ||
             (listErr == kCGErrorSuccess && count == 0 && is_display_wrangler_asleep())) {
             g_cg_fail_streak = 0;
             return;
@@ -816,6 +977,9 @@ static void check_display_modes(bool fromCallback) {
             const bool earlyBoot = (listErr == kCGErrorSuccess && count == 0 && boot_age_sec() < 25);
             g_cg_fail_streak++;
             if (g_cg_fail_streak >= (earlyBoot ? 20 : 4)) {
+                double nowFail = monotonic_now();
+                double minGap = (g_reexec_streak >= 3) ? 60.0 : 10.0;
+                if (g_last_reexec_at > 0.0 && (nowFail - g_last_reexec_at) < minGap) return;
                 dlog("watchdog: CGGetActiveDisplayList failed (err=%d count=%u ws=%d); re-execing for fresh CGS session",
                      (int)listErr, count, (int)g_ws_pid);
                 if (earlyBoot) usleep(250000);
@@ -827,7 +991,7 @@ static void check_display_modes(bool fromCallback) {
     }
     g_cg_fail_streak = 0;
 
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    double now = monotonic_now();
     bool hasVirtual = false;
     bool anyNullMode = false;
     uint32_t physSig = 0;
@@ -841,19 +1005,32 @@ static void check_display_modes(bool fromCallback) {
             else CFRelease(probe);
         }
     }
+    if (anyNullMode) {
+        g_any_null_streak++;
+        g_healthy_since = 0.0;
+    } else {
+        g_any_null_streak = 0;
+        if (g_healthy_since <= 0.0) g_healthy_since = now;
+        else if ((now - g_healthy_since) >= 30.0) g_reexec_streak = 0;
+    }
 
     uid_t curGuiUid = console_gui_uid();
     const bool newPhys = (g_last_phys_sig != 0 && physSig != g_last_phys_sig);
     const bool guiLogin = (g_last_gui_uid == 0 && curGuiUid >= 500);
-    if (newPhys || anyNullMode) {
+    if (newPhys || anyNullMode || guiLogin) {
         g_last_topo_change = now;
+        g_wall_check_until = now + 15.0;
     }
-    if ((newPhys || anyNullMode || guiLogin) && !fromCallback && !hasVirtual &&
+    const bool wantNullReexec = (anyNullMode && g_any_null_streak >= 2);
+    if ((newPhys || wantNullReexec || guiLogin) && !fromCallback && !hasVirtual &&
         !g_blanked_by_daemon && !g_clamshell_disabled && boot_age_sec() >= 10) {
-        dlog("watchdog: CGS session refresh (newPhys=%d anyNull=%d guiLogin=%d uid=%u); re-execing",
-             (int)newPhys, (int)anyNullMode, (int)guiLogin, (unsigned)curGuiUid);
-        usleep(50000);
-        reexec_daemon();
+        double minGap = (g_reexec_streak >= 3) ? 60.0 : 10.0;
+        if (g_last_reexec_at <= 0.0 || (now - g_last_reexec_at) >= minGap) {
+            dlog("watchdog: CGS session refresh (newPhys=%d anyNull=%d guiLogin=%d uid=%u streak=%d); re-execing",
+                 (int)newPhys, (int)anyNullMode, (int)guiLogin, (unsigned)curGuiUid, g_reexec_streak);
+            usleep(50000);
+            reexec_daemon();
+        }
     }
     if (physSig != 0) {
         if (g_last_phys_sig != 0 && physSig != g_last_phys_sig) g_wall_mismatch_heals = 0;
@@ -872,9 +1049,9 @@ static void check_display_modes(bool fromCallback) {
     if (hasVirtual != g_prev_virtual_present) {
         g_prev_virtual_present = hasVirtual;
         g_last_topo_change = now;
+        g_wall_check_until = now + 15.0;
         if (hasVirtual) {
-            int fd = open(kSidecarFlag, O_CREAT | O_WRONLY | O_TRUNC, 0644);
-            if (fd >= 0) close(fd);
+            safe_create_flag_file(kSidecarFlag);
             g_pending_avc_cleanup = false;
             dlog("topology: virtual display attached (active displays=%u)", count);
         } else {
@@ -885,7 +1062,8 @@ static void check_display_modes(bool fromCallback) {
         }
     }
 
-    const bool inTransitionGuard = hasVirtual || ((now - g_last_topo_change) < 6.0 && g_last_topo_change > 0.0);
+    const double guardWindow = hasVirtual ? 8.0 : 6.0;
+    const bool inTransitionGuard = (g_last_topo_change > 0.0 && (now - g_last_topo_change) < guardWindow);
 
     if (!inTransitionGuard) {
         uint32_t physCount = 0;
@@ -910,7 +1088,7 @@ static void check_display_modes(bool fromCallback) {
         }
         const bool wantBootPreset = (!g_boot_preset_done && !hasVirtual && !deferForBootSplash &&
                                      !g_blanked_by_daemon && !g_clamshell_disabled && age < 45);
-        static CFAbsoluteTime s_last_boot_apply = 0.0;
+        static double s_last_boot_apply = 0.0;
         static int s_boot_apply_attempts = 0;
         NSMutableArray<NSString *> *bootSpecs = nil;
 
@@ -1014,7 +1192,8 @@ static void check_display_modes(bool fromCallback) {
             if (now + 2.0 > g_burst_until) g_burst_until = now + 2.0;
             set_timer_interval(100);
         }
-        if (curGuiUid >= 500 && !g_blanked_by_daemon && !g_clamshell_disabled && g_wall_mismatch_heals < 2) {
+        if (curGuiUid >= 500 && !g_blanked_by_daemon && !g_clamshell_disabled &&
+            g_wall_mismatch_heals < 2 && now < g_wall_check_until) {
             char mmDesc[96] = "";
             if (dock_has_mismatched_wallpaper(curGuiUid, ids, count, mmDesc, sizeof(mmDesc))) {
                 if (g_wall_mismatch_since == 0.0) g_wall_mismatch_since = now;
@@ -1040,7 +1219,12 @@ static void check_display_modes(bool fromCallback) {
         return;
     }
 
-    /* Virtual display online OR within 6s transition window: guard physical displays from fallback downgrade */
+    /* Transition guard window: protect physical displays from fallback downgrade while capping retries */
+    if (g_guard_epoch_topo != g_last_topo_change) {
+        g_guard_epoch_topo = g_last_topo_change;
+        g_guard_epoch_attempts = 0;
+    }
+    if (g_guard_epoch_attempts >= 3) return;
     NSMutableArray<NSString *> *specs = [NSMutableArray array];
 
     for (uint32_t i = 0; i < count; i++) {
@@ -1086,11 +1270,15 @@ static void check_display_modes(bool fromCallback) {
                     size_t tpw = CGDisplayModeGetPixelWidth(target);
                     size_t tph = CGDisplayModeGetPixelHeight(target);
                     double thz = CGDisplayModeGetRefreshRate(target);
-                    [specs addObject:[NSString stringWithFormat:@"%u:%zu:%zu:%zu:%zu:%.2f",
-                                      (unsigned)d, tw, th, tpw, tph, thz]];
-                    dlog("restoring %s display 0x%x from %zux%zu@%.1fHz -> %zux%zu(%zux%zupx)@%.1fHz",
-                         builtin ? "builtin" : "external", d, curW, curH, curHz,
-                         tw, th, tpw, tph, thz);
+                    bool alreadyBest = (tw == curW && th == curH && tpw == curPW && tph == curPH &&
+                                        fabs(thz - curHz) < 0.5);
+                    if (!alreadyBest) {
+                        [specs addObject:[NSString stringWithFormat:@"%u:%zu:%zu:%zu:%zu:%.2f",
+                                          (unsigned)d, tw, th, tpw, tph, thz]];
+                        dlog("restoring %s display 0x%x from %zux%zu@%.1fHz -> %zux%zu(%zux%zupx)@%.1fHz",
+                             builtin ? "builtin" : "external", d, curW, curH, curHz,
+                             tw, th, tpw, tph, thz);
+                    }
                     CFRelease(target);
                 }
             }
@@ -1098,18 +1286,28 @@ static void check_display_modes(bool fromCallback) {
         CFRelease(cur);
     }
 
-    apply_display_mode_specs(specs);
+    if (specs.count > 0) {
+        g_guard_epoch_attempts++;
+        apply_display_mode_specs(specs);
+    }
 }
 
 static void display_reconfig_cb(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *userInfo) {
     (void)display; (void)userInfo;
     if (flags & kCGDisplayBeginConfigurationFlag) return;
-    const int64_t delays_ms[] = { 300, 1200, 2200 };
-    for (size_t i = 0; i < sizeof(delays_ms) / sizeof(delays_ms[0]); i++) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delays_ms[i] * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-            check_display_modes(true);
+    if (!g_reconfig_timer) {
+        g_reconfig_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        dispatch_source_set_event_handler(g_reconfig_timer, ^{
+            @autoreleasepool {
+                check_display_modes(true);
+            }
         });
+        dispatch_resume(g_reconfig_timer);
     }
+    dispatch_source_set_timer(g_reconfig_timer,
+                              dispatch_time(DISPATCH_TIME_NOW, 350 * (int64_t)NSEC_PER_MSEC),
+                              DISPATCH_TIME_FOREVER,
+                              50 * NSEC_PER_MSEC);
 }
 
 static bool read_iopm_state(bool *outClamshell, double *outIdleSec) {
@@ -1186,16 +1384,32 @@ static int read_bootarg_idle_sec(void) {
 }
 
 static int read_idle_limit_sec(void) {
-    FILE *f = fopen(kIdleCfgPath, "r");
-    if (f) {
-        int v = -1;
-        int ok = fscanf(f, "%d", &v);
-        fclose(f);
-        if (ok == 1) return v < 0 ? 0 : v;
+    double now = monotonic_now();
+    if (g_cached_idle_limit >= 0 && (now - g_cached_idle_checked_at) < 30.0) {
+        return g_cached_idle_limit;
+    }
+    g_cached_idle_checked_at = now;
+    struct stat st;
+    if (stat(kIdleCfgPath, &st) == 0) {
+        if (g_cached_idle_limit < 0 || st.st_mtimespec.tv_sec != g_cached_idle_mtime) {
+            FILE *f = fopen(kIdleCfgPath, "r");
+            if (f) {
+                int v = -1;
+                int ok = fscanf(f, "%d", &v);
+                fclose(f);
+                if (ok == 1) {
+                    g_cached_idle_limit = v < 0 ? 0 : v;
+                    g_cached_idle_mtime = st.st_mtimespec.tv_sec;
+                    return g_cached_idle_limit;
+                }
+            }
+        } else {
+            return g_cached_idle_limit;
+        }
     }
     int bootIdle = read_bootarg_idle_sec();
-    if (bootIdle >= 0) return bootIdle;
-    return 1200; /* Default 20 minutes OLED burn-in protection */
+    g_cached_idle_limit = (bootIdle >= 0) ? bootIdle : 1200; /* Default 20 minutes OLED burn-in protection */
+    return g_cached_idle_limit;
 }
 
 static void set_timer_interval(uint64_t ms) {
@@ -1209,7 +1423,7 @@ static void set_timer_interval(uint64_t ms) {
 }
 
 static void hold_dgpu_awake_for_hotplug(double seconds, const char *reason) {
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    double now = monotonic_now();
     if (g_rtd3_wake_conn == IO_OBJECT_NULL) {
         io_service_t nvr = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NVRM"));
         if (nvr) {
@@ -1267,8 +1481,8 @@ static void ensure_late_nvaccel_pipe_armed(bool forceImmediate) {
     if (!is_contiguous_head_mask(pub)) return;
 
     static int s_last_pub = 0;
-    static CFAbsoluteTime s_pub_stable_since = 0.0;
-    const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    static double s_pub_stable_since = 0.0;
+    const double now = monotonic_now();
     if (pub != s_last_pub) {
         s_last_pub = pub;
         s_pub_stable_since = now;
@@ -1333,9 +1547,14 @@ static int detect_ac_power(void) {
 }
 
 static void sync_promotion_power_policy(void) {
+    double now = monotonic_now();
+    if (!g_power_source_dirty && (now - g_last_power_check_at) < 30.0) return;
+    g_power_source_dirty = false;
+    g_last_power_check_at = now;
     if (sys_get_int("debug.legionhybrid_mux_state", 1) == 2) return;
     int ac = detect_ac_power();
     if (ac < 0) return;
+    if (ac == g_last_promo_ac) return;
     g_last_promo_ac = ac;
     if (access("/Library/XeGfx/desktop/promotion-manual", F_OK) != 0) {
         int cur = sys_get_int("debug.xeintelfb_promotion", -1);
@@ -1384,10 +1603,12 @@ static void sync_legionec_epp(long bootAge) {
         if (wantEpp < 0 || wantEpp > 255) return;
         int curEpp = sys_get_int("debug.legioncpu.epp", -1);
         if (curEpp < 0) return;
-        if (curEpp != wantEpp && sys_set_int("debug.legioncpu.epp", wantEpp)) {
+        bool applied = (curEpp == wantEpp);
+        if (!applied && sys_set_int("debug.legioncpu.epp", wantEpp)) {
             dlog("ec-epp: synced debug.legioncpu.epp %d -> %d (seq=%d)", curEpp, wantEpp, eppSeq);
+            applied = true;
         }
-        g_last_ec_epp_seq = eppSeq;
+        if (applied) g_last_ec_epp_seq = eppSeq;
         return;
     }
 
@@ -1410,12 +1631,28 @@ static void sync_legionec_epp(long bootAge) {
     int wantEpp = compute_ec_epp(mode, ac);
     int curEpp = sys_get_int("debug.legioncpu.epp", -1);
     if (curEpp < 0) return;
-    if (curEpp != wantEpp && sys_set_int("debug.legioncpu.epp", wantEpp)) {
+    bool applied = (curEpp == wantEpp);
+    if (!applied && sys_set_int("debug.legioncpu.epp", wantEpp)) {
         dlog("ec-epp: synced debug.legioncpu.epp %d -> %d (mode=0x%x ac=%d)", curEpp, wantEpp, mode, ac);
+        applied = true;
     }
-    g_last_ec_fb_mode = mode;
-    g_last_ec_fb_ac = ac;
-    g_last_ec_fb_wakes = wakes;
+    if (applied) {
+        g_last_ec_fb_mode = mode;
+        g_last_ec_fb_ac = ac;
+        g_last_ec_fb_wakes = wakes;
+    }
+}
+
+static void update_steady_timer(long age, bool wantBlank) {
+    if (wantBlank) {
+        set_timer_interval(250); /* Fast 250ms wake poll while blanked */
+        return;
+    }
+    const double now = monotonic_now();
+    const bool burstPoll = (now < g_burst_until);
+    const bool earlyBoot = (age >= 0 && age < 25);
+    const bool fastPoll = (g_rtd3_wake_conn != IO_OBJECT_NULL);
+    set_timer_interval(burstPoll ? 100 : (earlyBoot ? 200 : (fastPoll ? 500 : 1500)));
 }
 
 static void check_hotplug_and_oled(void) {
@@ -1436,7 +1673,7 @@ static void check_hotplug_and_oled(void) {
                  g_last_hpd_seq, hpdSeq, rtd3State, (int)likelyUnplug);
             g_last_hpd_seq = hpdSeq;
             g_rtd3_fbprobed = false;
-            g_rtd3_wake_started = CFAbsoluteTimeGetCurrent();
+            g_rtd3_wake_started = monotonic_now();
             if (rtd3State == 3) {
                 hold_dgpu_awake_for_hotplug(12.0, "ACPI HPD GPE 0x81 (D3cold wake)");
             } else if (!likelyUnplug) {
@@ -1449,7 +1686,7 @@ static void check_hotplug_and_oled(void) {
         }
     }
     if (g_rtd3_wake_conn != IO_OBJECT_NULL) {
-        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        double now = monotonic_now();
         if (!g_rtd3_fbprobed && (now - g_rtd3_wake_started) >= 1.2 &&
             sys_get_int("debug.legionhybrid_rtd3_state", 0) == 0 &&
             sys_get_int("debug.nvaccel_heads_published", 0) == 0) {
@@ -1465,14 +1702,14 @@ static void check_hotplug_and_oled(void) {
         }
     }
 
-    if (boot_age_sec() >= 35) {
+    if (age >= 35) {
         ensure_late_nvaccel_pipe_armed(false);
     }
 
     /* Recover if NVRMNVDAFramebuffer wedged in IOFB0Hz=Yes without an active WindowServer shared client */
     if (!extNow && age >= 85 && sys_get_int("debug.legionhybrid_rtd3_state", 0) == 0 &&
         nv_has_wedged_external_fb()) {
-        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        double now = monotonic_now();
         if (g_wedged_since <= 0.0) g_wedged_since = now;
         if ((now - g_wedged_since) >= 3.0 && (now - g_last_recover_at) >= 10.0) {
             g_last_recover_at = now;
@@ -1488,8 +1725,9 @@ static void check_hotplug_and_oled(void) {
     if (age >= 15) {
         if ((int)extNow != g_last_ext_connected) {
             if (g_last_ext_connected >= 0) {
-                CFAbsoluteTime nowTopo = CFAbsoluteTimeGetCurrent();
+                double nowTopo = monotonic_now();
                 g_last_topo_change = nowTopo;
+                g_wall_check_until = nowTopo + 15.0;
                 g_burst_until = nowTopo + 6.0;
                 dlog("hotplug: NVRM external display %s (accelfb=%d iop_ok=%lld marks=%lld)",
                      extNow ? "CONNECTED" : "DISCONNECTED",
@@ -1537,7 +1775,7 @@ static void check_hotplug_and_oled(void) {
 
     /* 2. RTD3 idle cleanup after Sidecar disconnects when dGPU is awake (D0) */
     if (g_pending_avc_cleanup && !g_prev_virtual_present && !extNow &&
-        (CFAbsoluteTimeGetCurrent() - g_virtual_left_at) >= 3.0) {
+        (monotonic_now() - g_virtual_left_at) >= 3.0) {
         g_pending_avc_cleanup = false;
         if (access(kRtd3OnPath, F_OK) == 0 && sys_get_int("debug.legionhybrid_rtd3_state", 3) == 0) {
             dlog("rtd3: virtual display closed with dGPU in D0; recycling idle avconferenced");
@@ -1548,11 +1786,47 @@ static void check_hotplug_and_oled(void) {
     /* 3. Clamshell Mode & Idle OLED 0-Nit Auto-Blanking */
     bool clamshell = false;
     double idleSec = 0.0;
-    if (!read_iopm_state(&clamshell, &idleSec)) return;
+    if (!read_iopm_state(&clamshell, &idleSec)) {
+        update_steady_timer(age, false);
+        return;
+    }
 
     const bool clamshellAllowed = (access(kClamshellOff, F_OK) != 0);
     const bool wantClamshellOffline = clamshell && clamshellAllowed && extNow;
     const bool wantClamshellBlank = clamshell && clamshellAllowed && (extNow || g_prev_virtual_present);
+    const double nowPm = monotonic_now();
+
+    /* Restore builtin display even if debug.xeintelfb_blank is absent; only clear flag on success. */
+    if (!wantClamshellOffline && g_clamshell_disabled) {
+        if (nowPm >= g_clamshell_reenable_next_at) {
+            bool ok = (g_clamshell_builtin_id == 0) || invoke_set_display_enabled(g_clamshell_builtin_id, true);
+            if (ok) {
+                g_clamshell_disabled = false;
+                g_clamshell_reenable_backoff = 1.0;
+                g_clamshell_reenable_next_at = 0.0;
+                g_last_topo_change = nowPm;
+                g_wall_check_until = nowPm + 15.0;
+                persist_blank_state_file();
+                dlog("clamshell: restored builtin display 0x%x online [lid_closed=%d ext=%d]",
+                     (unsigned)g_clamshell_builtin_id, (int)clamshell, (int)extNow);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 350 * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                    @autoreleasepool { check_display_modes(true); }
+                });
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1300 * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                    @autoreleasepool { check_display_modes(true); }
+                });
+            } else {
+                dlog("clamshell: restore builtin 0x%x failed; retrying in %.0fs",
+                     (unsigned)g_clamshell_builtin_id, g_clamshell_reenable_backoff);
+                g_clamshell_reenable_next_at = nowPm + g_clamshell_reenable_backoff;
+                g_clamshell_reenable_backoff *= 2.0;
+                if (g_clamshell_reenable_backoff > 16.0) g_clamshell_reenable_backoff = 16.0;
+            }
+        }
+    } else if (!g_clamshell_disabled) {
+        g_clamshell_reenable_backoff = 1.0;
+        g_clamshell_reenable_next_at = 0.0;
+    }
 
     const int idleLimit = read_idle_limit_sec();
     if (g_idle_offset < 0.0) g_idle_offset = idleSec;
@@ -1568,24 +1842,9 @@ static void check_hotplug_and_oled(void) {
 
     const bool wantBlank = wantClamshellBlank || wantIdleBlank;
     const int curBlank = sys_get_int("debug.xeintelfb_blank", -1);
-    if (curBlank < 0) return;
-
-    /* Real-Mac Clamshell topology promotion: take builtin display offline when lid closes with external display,
-     * so WindowServer promotes external display to sole primary display; restore when lid opens or external unplugs. */
-    if (!wantClamshellOffline && g_clamshell_disabled) {
-        if (g_clamshell_builtin_id != 0) {
-            invoke_set_display_enabled(g_clamshell_builtin_id, true);
-        }
-        g_clamshell_disabled = false;
-        g_last_topo_change = CFAbsoluteTimeGetCurrent();
-        dlog("clamshell: restored builtin display 0x%x online [lid_closed=%d ext=%d]",
-             (unsigned)g_clamshell_builtin_id, (int)clamshell, (int)extNow);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 350 * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-            check_display_modes(true);
-        });
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1300 * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-            check_display_modes(true);
-        });
+    if (curBlank < 0) {
+        update_steady_timer(age, false);
+        return;
     }
 
     if (wantBlank) {
@@ -1596,6 +1855,7 @@ static void check_hotplug_and_oled(void) {
             }
             if (sys_set_int("debug.xeintelfb_blank", 1)) {
                 g_blanked_by_daemon = true;
+                persist_blank_state_file();
                 dlog("oled: blanked internal panel (0 nits) [reason=%s clamshell=%d idle=%.0fs]",
                      wantClamshellBlank ? "clamshell" : "idle", (int)clamshell, idleSec);
             } else if (g_saved_xeflip_on_blank) {
@@ -1604,37 +1864,52 @@ static void check_hotplug_and_oled(void) {
             }
         }
         if (wantClamshellOffline && !g_clamshell_disabled) {
-            CGDirectDisplayID bid = find_builtin_display_id();
-            if (bid != 0 && invoke_set_display_enabled(bid, false)) {
-                g_clamshell_builtin_id = bid;
-                g_clamshell_disabled = true;
-                dlog("clamshell: disabled builtin display 0x%x -> external promoted to sole primary", (unsigned)bid);
+            if (nowPm >= g_clamshell_disable_next_at) {
+                CGDirectDisplayID bid = find_builtin_display_id();
+                if (bid != 0 && invoke_set_display_enabled(bid, false)) {
+                    g_clamshell_builtin_id = bid;
+                    g_clamshell_disabled = true;
+                    g_clamshell_disable_backoff = 1.0;
+                    g_clamshell_disable_next_at = 0.0;
+                    persist_blank_state_file();
+                    dlog("clamshell: disabled builtin display 0x%x -> external promoted to sole primary", (unsigned)bid);
+                } else {
+                    dlog("clamshell: disable builtin failed; backing off %.0fs", g_clamshell_disable_backoff);
+                    g_clamshell_disable_next_at = nowPm + g_clamshell_disable_backoff;
+                    g_clamshell_disable_backoff *= 2.0;
+                    if (g_clamshell_disable_backoff > 30.0) g_clamshell_disable_backoff = 30.0;
+                }
             }
+        } else {
+            g_clamshell_disable_backoff = 1.0;
+            g_clamshell_disable_next_at = 0.0;
         }
-        set_timer_interval(250); /* Fast 250ms wake poll while blanked */
+        update_steady_timer(age, true);
     } else {
+        g_clamshell_disable_backoff = 1.0;
+        g_clamshell_disable_next_at = 0.0;
         if (g_blanked_by_daemon || g_saved_xeflip_on_blank) {
-            if (curBlank != 0 && g_blanked_by_daemon) {
-                sys_set_int("debug.xeintelfb_blank", 0);
+            bool unblankOk = (curBlank == 0 || !g_blanked_by_daemon);
+            if (!unblankOk) {
+                unblankOk = sys_set_int("debug.xeintelfb_blank", 0);
             }
-            if (g_saved_xeflip_on_blank) {
-                sys_set_int("debug.nvaccel_xeflip", 1);
-                g_saved_xeflip_on_blank = false;
+            if (unblankOk) {
+                if (g_saved_xeflip_on_blank) {
+                    sys_set_int("debug.nvaccel_xeflip", 1);
+                    g_saved_xeflip_on_blank = false;
+                }
+                g_blanked_by_daemon = false;
+                persist_blank_state_file();
+                dlog("oled: woke internal panel [clamshell=%d idle=%.1fs curBlank=%d]", (int)clamshell, idleSec, curBlank);
             }
-            g_blanked_by_daemon = false;
-            dlog("oled: woke internal panel [clamshell=%d idle=%.1fs curBlank=%d]", (int)clamshell, idleSec, curBlank);
         }
-        const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-        const bool burstPoll = (now < g_burst_until);
-        const bool earlyBoot = (age >= 0 && age < 25);
-        const bool fastPoll = (sys_get_int("debug.legionhybrid_rtd3_state", 0) == 3) || (g_rtd3_wake_conn != IO_OBJECT_NULL);
-        set_timer_interval(burstPoll ? 100 : (earlyBoot ? 200 : (fastPoll ? 500 : 1500)));
+        update_steady_timer(age, false);
     }
 }
 
 static void schedule_hotplug_burst(const char *why) {
     (void)why;
-    const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    const double now = monotonic_now();
     if (now + 6.0 > g_burst_until) g_burst_until = now + 6.0;
     set_timer_interval(100);
     if (g_event_kick_queued) return;
@@ -1651,8 +1926,23 @@ static void schedule_hotplug_burst(const char *why) {
 static void on_iokit_interest(void *refcon, io_service_t service, uint32_t messageType, void *messageArgument) {
     (void)refcon; (void)service; (void)messageArgument;
     if (messageType == kIOMessageServicePropertyChange) {
+        int hpdSeq = sys_get_int("debug.legionhybrid_hpd_seq", -1);
+        if (hpdSeq >= 0 && g_last_hpd_seq >= 0 && hpdSeq == g_last_hpd_seq) {
+            return; /* Ignore unrelated IOResources property changes */
+        }
         schedule_hotplug_burst("IOResources HPD notify");
     }
+}
+
+static void on_power_source_change(void *ctx) {
+    (void)ctx;
+    g_power_source_dirty = true;
+    g_last_promo_ac = -1;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            sync_promotion_power_policy();
+        }
+    });
 }
 
 static void drain_io_iterator(io_iterator_t it) {
@@ -1713,7 +2003,8 @@ static void on_system_power_event(void *refcon, io_service_t service, natural_t 
         case kIOMessageSystemHasPoweredOn:
             g_system_sleeping = false;
             g_last_promo_ac = -1;
-            g_sleep_wake_grace_until = CFAbsoluteTimeGetCurrent() + 6.0;
+            g_power_source_dirty = true;
+            g_sleep_wake_grace_until = monotonic_now() + 6.0;
             g_cg_fail_streak = 0;
             dlog("pm: HasPoweredOn -> scheduling hotplug/mode burst");
             schedule_hotplug_burst("system wake");
@@ -1752,6 +2043,11 @@ static void setup_iokit_notifications(void) {
         drain_io_iterator(g_disp_term_it);
     }
 
+    g_ps_notify_src = IOPSNotificationCreateRunLoopSource(on_power_source_change, NULL);
+    if (g_ps_notify_src) {
+        CFRunLoopAddSource(CFRunLoopGetMain(), g_ps_notify_src, kCFRunLoopCommonModes);
+    }
+
     g_pm_root_port = IORegisterForSystemPower(NULL, &g_pm_notify_port, on_system_power_event, &g_pm_notifier);
     if (g_pm_root_port != IO_OBJECT_NULL && g_pm_notify_port) {
         CFRunLoopSourceRef pmSrc = IONotificationPortGetRunLoopSource(g_pm_notify_port);
@@ -1775,21 +2071,26 @@ static void clean_exit_handler(void) {
         IOServiceClose(g_pm_root_port);
         g_pm_root_port = IO_OBJECT_NULL;
     }
+    if (g_ps_notify_src) {
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), g_ps_notify_src, kCFRunLoopCommonModes);
+        CFRelease(g_ps_notify_src);
+        g_ps_notify_src = NULL;
+    }
     if (g_rtd3_wake_conn != IO_OBJECT_NULL) {
         IOServiceClose(g_rtd3_wake_conn);
         g_rtd3_wake_conn = IO_OBJECT_NULL;
     }
+    /* Fast sysctl unblank FIRST so ExitTimeOut cannot leave the panel dark;
+       never write debug.nvaccel_xeflip=1 here to avoid racing shutdown-quiesce.sh. */
+    if (g_blanked_by_daemon) {
+        sys_set_int("debug.xeintelfb_blank", 0);
+        g_blanked_by_daemon = false;
+        g_saved_xeflip_on_blank = false;
+    }
+    unlink(kBlankStatePath);
     if (g_clamshell_disabled && g_clamshell_builtin_id != 0) {
         invoke_set_display_enabled(g_clamshell_builtin_id, true);
         g_clamshell_disabled = false;
-    }
-    if (g_blanked_by_daemon) {
-        sys_set_int("debug.xeintelfb_blank", 0);
-        if (g_saved_xeflip_on_blank) {
-            sys_set_int("debug.nvaccel_xeflip", 1);
-            g_saved_xeflip_on_blank = false;
-        }
-        g_blanked_by_daemon = false;
     }
     dlog("daemon exiting cleanly on signal");
     _exit(0);
@@ -1875,6 +2176,20 @@ int main(int argc, const char *argv[]) {
         check_display_modes(false);
         check_hotplug_and_oled();
 
+        /* Watch WindowServer exit via kqueue/DISPATCH_SOURCE_TYPE_PROC instead of scanning KERN_PROC_ALL every tick */
+        g_ws_proc_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, (uintptr_t)g_ws_pid,
+                                               DISPATCH_PROC_EXIT, dispatch_get_main_queue());
+        if (g_ws_proc_src) {
+            dispatch_source_set_event_handler(g_ws_proc_src, ^{
+                @autoreleasepool {
+                    dlog("watchdog: WindowServer pid=%d exited; waiting 2s before re-execing for fresh CGS session", (int)g_ws_pid);
+                    sleep(2);
+                    reexec_daemon();
+                }
+            });
+            dispatch_resume(g_ws_proc_src);
+        }
+
         g_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
         dispatch_source_set_timer(g_timer,
                                   dispatch_time(DISPATCH_TIME_NOW, (int64_t)(g_timer_ms * NSEC_PER_MSEC)),
@@ -1882,12 +2197,14 @@ int main(int argc, const char *argv[]) {
                                   100 * NSEC_PER_MSEC);
         dispatch_source_set_event_handler(g_timer, ^{
             @autoreleasepool {
-                pid_t curWs = find_windowserver_pid();
-                if (curWs > 0 && g_ws_pid > 0 && curWs != g_ws_pid) {
-                    dlog("watchdog: WindowServer restarted (pid %d -> %d); waiting 2s before re-execing for fresh CGS session",
-                         (int)g_ws_pid, (int)curWs);
-                    sleep(2);
-                    reexec_daemon();
+                if (!g_ws_proc_src) {
+                    pid_t curWs = find_windowserver_pid();
+                    if (curWs > 0 && g_ws_pid > 0 && curWs != g_ws_pid) {
+                        dlog("watchdog: WindowServer restarted (pid %d -> %d); waiting 2s before re-execing for fresh CGS session",
+                             (int)g_ws_pid, (int)curWs);
+                        sleep(2);
+                        reexec_daemon();
+                    }
                 }
                 check_display_modes(false);
                 check_hotplug_and_oled();
