@@ -147,6 +147,7 @@ ws_poll=""
 ws_after=""
 if [ "$early_ok" = "1" ]; then
   sysctl -w debug.xegfx_auto_confirm=1 > /dev/null 2>&1 || true
+  sysctl -w debug.xegfx_vm_batch=16 > /dev/null 2>&1 || true
   clear_auto_pending
   ws_poll=$(pgrep -x WindowServer | head -1 || true)
   if [ "${frames:-0}" -lt 5 ]; then
@@ -217,6 +218,7 @@ fi
 if [ "${frames:-0}" -gt 0 ] && [ -n "$latest_run" ] && [ -n "$ws_after" ] && [ "$ws_after" = "$ws_poll" ] && \
    { [ "$latest_run" = "kernel-boot" ] || ! grep -q "CRASH LOOP" "$latest_run/guard.log" 2>/dev/null; }; then
   sysctl -w debug.xegfx_auto_confirm=1 > /dev/null 2>&1 || true
+  sysctl -w debug.xegfx_vm_batch=16 > /dev/null 2>&1 || true
   clear_auto_pending
   log "confirmed: $frames frames on panel (run $(basename "$latest_run"), boot_age=$(boot_age_sec)s)"
   case " $(sysctl -n kern.bootargs 2>/dev/null || true) " in
