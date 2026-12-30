@@ -745,13 +745,15 @@ static void restore_state_from_env(void) {
 }
 
 __attribute__((noreturn))
-static void reexec_daemon(void) {
+static void reexec_daemon(bool countTowardsBackoff) {
     if (g_rtd3_wake_conn != IO_OBJECT_NULL) {
         IOServiceClose(g_rtd3_wake_conn);
         g_rtd3_wake_conn = IO_OBJECT_NULL;
     }
-    g_last_reexec_at = monotonic_now();
-    g_reexec_streak++;
+    if (countTowardsBackoff) {
+        g_last_reexec_at = monotonic_now();
+        g_reexec_streak++;
+    }
     serialize_state_to_env();
     execv("/Library/XeGfx/desktop/xegfx-displayd", g_orig_argv);
     execv(g_orig_argv[0], g_orig_argv);
@@ -975,16 +977,21 @@ static void check_display_modes(bool fromCallback) {
         if (!fromCallback && !g_blanked_by_daemon && !g_clamshell_disabled &&
             g_ws_pid > 0 && find_windowserver_pid() == g_ws_pid) {
             const bool earlyBoot = (listErr == kCGErrorSuccess && count == 0 && boot_age_sec() < 25);
+            const bool earlyIopLive = earlyBoot && xegfx_iop_is_live();
             g_cg_fail_streak++;
-            if (g_cg_fail_streak >= (earlyBoot ? 20 : 4)) {
-                double nowFail = monotonic_now();
-                double minGap = (g_reexec_streak >= 3) ? 60.0 : 10.0;
-                if (g_last_reexec_at > 0.0 && (nowFail - g_last_reexec_at) < minGap) return;
-                dlog("watchdog: CGGetActiveDisplayList failed (err=%d count=%u ws=%d); re-execing for fresh CGS session",
-                     (int)listErr, count, (int)g_ws_pid);
-                if (earlyBoot) usleep(250000);
+            const int failThresh = earlyBoot ? (earlyIopLive ? 3 : 20) : 4;
+            if (g_cg_fail_streak >= failThresh) {
+                if (!earlyBoot) {
+                    double nowFail = monotonic_now();
+                    double minGap = (g_reexec_streak >= 3) ? 60.0 : 10.0;
+                    if (g_last_reexec_at > 0.0 && (nowFail - g_last_reexec_at) < minGap) return;
+                }
+                dlog("watchdog: CGGetActiveDisplayList failed (err=%d count=%u ws=%d iop=%d); re-execing for fresh CGS session",
+                     (int)listErr, count, (int)g_ws_pid, (int)earlyIopLive);
+                if (earlyIopLive) usleep(100000);
+                else if (earlyBoot) usleep(250000);
                 else sleep(1);
-                reexec_daemon();
+                reexec_daemon(!earlyBoot);
             }
         }
         return;
@@ -1022,14 +1029,15 @@ static void check_display_modes(bool fromCallback) {
         g_wall_check_until = now + 15.0;
     }
     const bool wantNullReexec = (anyNullMode && g_any_null_streak >= 2);
-    if ((newPhys || wantNullReexec || guiLogin) && !fromCallback && !hasVirtual &&
+    const bool eventDriven = (newPhys || guiLogin);
+    if ((eventDriven || wantNullReexec) && !fromCallback && !hasVirtual &&
         !g_blanked_by_daemon && !g_clamshell_disabled && boot_age_sec() >= 10) {
         double minGap = (g_reexec_streak >= 3) ? 60.0 : 10.0;
-        if (g_last_reexec_at <= 0.0 || (now - g_last_reexec_at) >= minGap) {
+        if (eventDriven || g_last_reexec_at <= 0.0 || (now - g_last_reexec_at) >= minGap) {
             dlog("watchdog: CGS session refresh (newPhys=%d anyNull=%d guiLogin=%d uid=%u streak=%d); re-execing",
                  (int)newPhys, (int)anyNullMode, (int)guiLogin, (unsigned)curGuiUid, g_reexec_streak);
             usleep(50000);
-            reexec_daemon();
+            reexec_daemon(!eventDriven);
         }
     }
     if (physSig != 0) {
@@ -1190,6 +1198,7 @@ static void check_display_modes(bool fromCallback) {
         if (bootSpecs.count > 0) {
             apply_display_mode_specs_ex(bootSpecs, false);
             if (now + 2.0 > g_burst_until) g_burst_until = now + 2.0;
+            if (now + 15.0 > g_wall_check_until) g_wall_check_until = now + 15.0;
             set_timer_interval(100);
         }
         if (curGuiUid >= 500 && !g_blanked_by_daemon && !g_clamshell_disabled &&
@@ -2184,7 +2193,7 @@ int main(int argc, const char *argv[]) {
                 @autoreleasepool {
                     dlog("watchdog: WindowServer pid=%d exited; waiting 2s before re-execing for fresh CGS session", (int)g_ws_pid);
                     sleep(2);
-                    reexec_daemon();
+                    reexec_daemon(false);
                 }
             });
             dispatch_resume(g_ws_proc_src);
@@ -2203,7 +2212,7 @@ int main(int argc, const char *argv[]) {
                         dlog("watchdog: WindowServer restarted (pid %d -> %d); waiting 2s before re-execing for fresh CGS session",
                              (int)g_ws_pid, (int)curWs);
                         sleep(2);
-                        reexec_daemon();
+                        reexec_daemon(false);
                     }
                 }
                 check_display_modes(false);

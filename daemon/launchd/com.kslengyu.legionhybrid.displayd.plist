@@ -17,7 +17,7 @@
     <key>ExitTimeOut</key>
     <integer>5</integer>
     <key>ProcessType</key>
-    <string>Adaptive</string>
+    <string>Interactive</string>
     <key>StandardErrorPath</key>
     <string>/Users/Shared/legion-diag/xegfx-displayd.err</string>
 </dict>
