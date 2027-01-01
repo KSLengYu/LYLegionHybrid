@@ -42,7 +42,7 @@ sudo legion-sleep-tune apply --efi /Volumes/1401/EFI/OC/config.plist
 sudo legion-sleep-tune rollback --efi /Volumes/1401/EFI/OC/config.plist
 ```
 
-**legion-sleep-tune** sets `pmset -a womp 0 ttyskeepawake 0 tcpkeepalive 0 powernap 0 proximitywake 0 standby 0 hibernatemode 0` (leaving `sleep`/`displaysleep` intact), writes `DarkWake Linger Duration = 0` (`15 s -> 0 s`) and restarts `powerd`, disables `CoreRCPlugin` HDMI-CEC (`CEC.Enabled=false`, caps 30 s stall), adds `NVRM_FLUSH_TIMEOUT_MS=30000` in `nvrm610.conf`, and adds `iognotifyto=3` (`90 s -> 3 s` cap; override with `IOG_NOTIFY_TO`) to the target `config.plist` and live NVRAM. Backups go to `/Users/Shared/legion-diag/backup-sleep-speed-<timestamp>`.
+**legion-sleep-tune** sets `pmset -a womp 0 ttyskeepawake 0 tcpkeepalive 0 powernap 0 proximitywake 0 standby 0 hibernatemode 0` (leaving `sleep`/`displaysleep` intact), writes `DarkWake Linger Duration = 0` (`15 s -> 0 s`) and restarts `powerd`, disables `CoreRCPlugin` HDMI-CEC (`CEC.Enabled=false`, caps 30 s stall), adds `NVRM_FLUSH_TIMEOUT_MS=30000` in `nvrm610.conf`, and strips legacy `iognotifyto=` from the target `config.plist` and live NVRAM by default (leaving `IOGraphicsFamily` at its default timeout so a 3 s timeout does not cut off `WillSleep` and cause black-screen wakes; opt-in override via `IOG_NOTIFY_TO`). Backups go to `/Users/Shared/legion-diag/backup-sleep-speed-<timestamp>`.
 
 ## Observed status on test hardware
 
@@ -77,7 +77,7 @@ sudo legion-sleep-tune rollback --efi /Volumes/1401/EFI/OC/config.plist
 - `watchthelight` ([watchthelight-labs/WTLHybridGfx](https://github.com/watchthelight-labs/WTLHybridGfx), [watchthelight-labs/WTLLegionCpuPower](https://github.com/watchthelight-labs/WTLLegionCpuPower)): original `LegionHybrid` ACPI/PCI base (`BSD-2-Clause`) and `LegionCpuPower` (`WTLLegionCpuPower`).
 - NullMoth Systems ([nullmoth/nvidia-macos-driver](https://github.com/nullmoth/nvidia-macos-driver)): `NVRM`, `NVRMFB`, `NVAccel`, `NVRMAGDC`, and `NVMTLDriver` (`PolyForm-Noncommercial-1.0.0`).
 - `mickys` (`mickys/nvenc`): upstream encoder/decoder patched by **patches/nvencvt_pci_class_rtd3.patch** (`MIT`).
-- `Game-5040` ([Game-5040/s0ix-sleep-macos](https://github.com/Game-5040/s0ix-sleep-macos)): `CoreRCPlugin`, `DarkWake Linger Duration`, `iognotifyto`, and `NVRM_FLUSH_TIMEOUT_MS` sleep tuning references (`MIT`).
+- `Game-5040` ([Game-5040/s0ix-sleep-macos](https://github.com/Game-5040/s0ix-sleep-macos)): `CoreRCPlugin`, `DarkWake Linger Duration`, and `NVRM_FLUSH_TIMEOUT_MS` sleep tuning references (`MIT`).
 - `KSLengYu`: **LegionHybrid 0.4.7** guards/RTD3 hooks, **xegfx-displayd**, boot/shutdown daemons, and **legion-dgpu**.
 
 Repository files follow `BSD-2-Clause` ([LICENSE](LICENSE) and [NOTICE](NOTICE)). Applying **patches/nullmoth_341_hybrid_plugin.patch** or **patches/hybrid_plugin_wip.patch** to `plugin/` produces plugin code governed by `PolyForm-Noncommercial-1.0.0`.

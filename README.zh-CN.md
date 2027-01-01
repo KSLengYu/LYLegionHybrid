@@ -42,7 +42,7 @@ sudo legion-sleep-tune apply --efi /Volumes/1401/EFI/OC/config.plist
 sudo legion-sleep-tune rollback --efi /Volumes/1401/EFI/OC/config.plist
 ```
 
-**legion-sleep-tune** 执行 `pmset -a womp 0 ttyskeepawake 0 tcpkeepalive 0 powernap 0 proximitywake 0 standby 0 hibernatemode 0`（保留 `sleep`/`displaysleep`），写入 `DarkWake Linger Duration = 0`（`15 s -> 0 s`）并重启 `powerd`，禁用 `CoreRCPlugin` HDMI-CEC（`CEC.Enabled=false`，避开 30 s 阻塞），在 `nvrm610.conf` 写入 `NVRM_FLUSH_TIMEOUT_MS=30000`，并向指定的 `config.plist` 和 NVRAM 追加 `iognotifyto=3`（`90 s -> 3 s` 超时上限，可用 `IOG_NOTIFY_TO` 覆盖）。备份保存在 `/Users/Shared/legion-diag/backup-sleep-speed-<timestamp>`。
+**legion-sleep-tune** 执行 `pmset -a womp 0 ttyskeepawake 0 tcpkeepalive 0 powernap 0 proximitywake 0 standby 0 hibernatemode 0`（保留 `sleep`/`displaysleep`），写入 `DarkWake Linger Duration = 0`（`15 s -> 0 s`）并重启 `powerd`，禁用 `CoreRCPlugin` HDMI-CEC（`CEC.Enabled=false`，避开 30 s 阻塞），在 `nvrm610.conf` 写入 `NVRM_FLUSH_TIMEOUT_MS=30000`，并默认从指定的 `config.plist` 和 NVRAM 移除旧版 `iognotifyto=`（保持 `IOGraphicsFamily` 默认超时，避免 3 s 超时截断 `WillSleep` 导致唤醒黑屏；如需覆盖可显式设置 `IOG_NOTIFY_TO`）。备份保存在 `/Users/Shared/legion-diag/backup-sleep-speed-<timestamp>`。
 
 ## 实机已验证状态
 
@@ -77,7 +77,7 @@ sudo legion-sleep-tune rollback --efi /Volumes/1401/EFI/OC/config.plist
 - `watchthelight`（[watchthelight-labs/WTLHybridGfx](https://github.com/watchthelight-labs/WTLHybridGfx)、[watchthelight-labs/WTLLegionCpuPower](https://github.com/watchthelight-labs/WTLLegionCpuPower)）：原 `LegionHybrid` ACPI/PCI 基础实现（`BSD-2-Clause`）及 `LegionCpuPower`（`WTLLegionCpuPower`）。
 - NullMoth Systems（[nullmoth/nvidia-macos-driver](https://github.com/nullmoth/nvidia-macos-driver)）：`NVRM`、`NVRMFB`、`NVAccel`、`NVRMAGDC` 与 `NVMTLDriver`（`PolyForm-Noncommercial-1.0.0`）。
 - `mickys`（`mickys/nvenc`）：**patches/nvencvt_pci_class_rtd3.patch** 所修编码/解码器上游仓库（`MIT`）。
-- `Game-5040`（[Game-5040/s0ix-sleep-macos](https://github.com/Game-5040/s0ix-sleep-macos)）：`CoreRCPlugin`、`DarkWake Linger Duration`、`iognotifyto` 与 `NVRM_FLUSH_TIMEOUT_MS` 睡眠参数参考（`MIT`）。
+- `Game-5040`（[Game-5040/s0ix-sleep-macos](https://github.com/Game-5040/s0ix-sleep-macos)）：`CoreRCPlugin`、`DarkWake Linger Duration` 与 `NVRM_FLUSH_TIMEOUT_MS` 睡眠参数参考（`MIT`）。
 - `KSLengYu`：**LegionHybrid 0.4.7** 安全护栏与 RTD3 Hook、**xegfx-displayd**、开关机守护及 **legion-dgpu**。
 
 本仓库代码按 `BSD-2-Clause` 授权（见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)）。将 **patches/nullmoth_341_hybrid_plugin.patch** 或 **patches/hybrid_plugin_wip.patch** 合入 `plugin/` 后的插件源码与产物仍受 `PolyForm-Noncommercial-1.0.0` 约束。

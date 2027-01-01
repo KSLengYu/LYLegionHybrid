@@ -10,7 +10,7 @@
 #
 # Environment:
 #   EFI_CFG=<path>       Optional OpenCore config.plist path to patch (same as --efi).
-#   IOG_NOTIFY_TO=<sec>  IOGraphicsFamily gIOGNotifyTO timeout in seconds (default: 3).
+#   IOG_NOTIFY_TO=<sec>  Optional IOGraphicsFamily gIOGNotifyTO override in seconds (unset by default; strips legacy iognotifyto=).
 set -euo pipefail
 
 PATH=/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin
@@ -20,7 +20,7 @@ PM_PLIST="/Library/Preferences/com.apple.PowerManagement.plist"
 NVRM_CONF="/Library/GPUBundles/nvmtl/nvrm610.conf"
 BACKUP_ROOT="/Users/Shared/legion-diag"
 BOOT_ARGS_GUID="7C436110-AB2A-4BBB-A880-FE41995C9F82"
-IOG_TO="${IOG_NOTIFY_TO:-3}"
+IOG_TO="${IOG_NOTIFY_TO:-}"
 EFI_CFG="${EFI_CFG:-}"
 
 die() { echo "ERROR: $*" >&2; exit 1; }
@@ -49,9 +49,11 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-case "$IOG_TO" in
-  ''|*[!0-9]*|0) die "IOG_NOTIFY_TO must be a positive integer (got: $IOG_TO)" ;;
-esac
+if [ -n "$IOG_TO" ]; then
+  case "$IOG_TO" in
+    *[!0-9]*|0) die "IOG_NOTIFY_TO must be a positive integer (got: $IOG_TO)" ;;
+  esac
+fi
 
 read_pm_linger() {
   python3 - "$PM_PLIST" <<'PY'
@@ -344,19 +346,30 @@ cmd_apply() {
 
   # 5. Update EFI config.plist if requested, with plutil validation and rollback on error.
   if [ -n "$EFI_CFG" ]; then
-    if ! update_efi_boot_args "$EFI_CFG" set "$IOG_TO" || ! plutil -lint "$EFI_CFG" >/dev/null; then
-      cp -p "$bk/config.plist" "$EFI_CFG"
-      die "Failed to update or validate $EFI_CFG (restored from backup)"
+    if [ -n "$IOG_TO" ]; then
+      if ! update_efi_boot_args "$EFI_CFG" set "$IOG_TO" || ! plutil -lint "$EFI_CFG" >/dev/null; then
+        cp -p "$bk/config.plist" "$EFI_CFG"
+        die "Failed to update or validate $EFI_CFG (restored from backup)"
+      fi
+    else
+      if ! update_efi_boot_args "$EFI_CFG" delete || ! plutil -lint "$EFI_CFG" >/dev/null; then
+        cp -p "$bk/config.plist" "$EFI_CFG"
+        die "Failed to strip iognotifyto from $EFI_CFG (restored from backup)"
+      fi
     fi
   fi
 
   # 6. Sync live NVRAM boot-args (takes effect on next boot).
-  update_nvram_boot_args set "$IOG_TO"
+  if [ -n "$IOG_TO" ]; then
+    update_nvram_boot_args set "$IOG_TO"
+  else
+    update_nvram_boot_args delete
+  fi
 
   echo "=== applied ==="
   echo "Backup dir      : $bk"
   cmd_status
-  echo "Note            : CoreRCPlugin.plist and iognotifyto=${IOG_TO} take full effect after reboot."
+  echo "Note            : CoreRCPlugin.plist and boot-args changes take full effect after reboot."
 }
 
 cmd_rollback() {
