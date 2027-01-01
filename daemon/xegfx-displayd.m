@@ -832,7 +832,6 @@ static bool dock_has_mismatched_wallpaper(uid_t uid, const CGDirectDisplayID *id
         if (wb.size.width < 100.0 || wb.size.height < 100.0) continue;
         bool matchedDisplay = false;
         for (uint32_t i = 0; i < count; i++) {
-            if (is_virtual_display(ids[i])) continue;
             CGRect db = CGDisplayBounds(ids[i]);
             if (fabs(wb.size.width - db.size.width) <= 4.0 &&
                 fabs(wb.size.height - db.size.height) <= 4.0) {
