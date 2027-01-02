@@ -811,40 +811,104 @@ static int run_apply_subcommand(int argc, const char *argv[], bool permanent) {
 }
 
 static void set_timer_interval(uint64_t ms);
+static bool is_display_wrangler_asleep(void);
+
+static bool is_console_screen_locked(void) {
+    CFDictionaryRef sess = CGSessionCopyCurrentDictionary();
+    if (!sess) return false;
+    bool locked = false;
+    CFTypeRef lockRef = CFDictionaryGetValue(sess, CFSTR("CGSSessionScreenIsLocked"));
+    if (lockRef && CFGetTypeID(lockRef) == CFBooleanGetTypeID() &&
+        CFBooleanGetValue((CFBooleanRef)lockRef)) {
+        locked = true;
+    }
+    CFTypeRef consoleRef = CFDictionaryGetValue(sess, kCGSessionOnConsoleKey);
+    if (consoleRef && CFGetTypeID(consoleRef) == CFBooleanGetTypeID() &&
+        !CFBooleanGetValue((CFBooleanRef)consoleRef)) {
+        locked = true;
+    }
+    CFRelease(sess);
+    return locked;
+}
 
 static bool dock_has_mismatched_wallpaper(uid_t uid, const CGDirectDisplayID *ids, uint32_t count,
                                           char *desc, size_t descSz) {
+    if (g_system_sleeping || is_display_wrangler_asleep() || is_console_screen_locked()) {
+        return false;
+    }
     pid_t dockPid = find_proc_pid("Dock", uid);
     if (dockPid <= 0) return false;
-    CFArrayRef arr = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
+    CFArrayRef arr = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
     if (!arr) return false;
     NSArray *wins = (__bridge NSArray *)arr;
     bool mismatched = false;
+    int dockWinCount = 0;
+    CGRect wpBounds[64];
+    int wpCount = 0;
     for (id item in wins) {
         if (![item isKindOfClass:[NSDictionary class]]) continue;
         NSDictionary *w = (NSDictionary *)item;
         NSNumber *pidNum = w[(id)kCGWindowOwnerPID];
         if (!pidNum || pidNum.intValue != dockPid) continue;
+        dockWinCount++;
         NSString *name = w[(id)kCGWindowName];
-        if (![name isKindOfClass:[NSString class]] || ![name hasPrefix:@"Wallpaper"]) continue;
+        NSNumber *layerNum = w[(id)kCGWindowLayer];
+        bool isNamedWp = ([name isKindOfClass:[NSString class]] && [name hasPrefix:@"Wallpaper"]);
+        bool isLayerWp = (!isNamedWp &&
+                          (![name isKindOfClass:[NSString class]] || name.length == 0) &&
+                          layerNum && layerNum.intValue <= -2147483620);
+        if (!isNamedWp && !isLayerWp) continue;
         CGRect wb = CGRectZero;
         if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(id)kCGWindowBounds], &wb)) continue;
         if (wb.size.width < 100.0 || wb.size.height < 100.0) continue;
-        bool matchedDisplay = false;
-        for (uint32_t i = 0; i < count; i++) {
-            CGRect db = CGDisplayBounds(ids[i]);
-            if (fabs(wb.size.width - db.size.width) <= 4.0 &&
-                fabs(wb.size.height - db.size.height) <= 4.0) {
-                matchedDisplay = true;
+        if (wpCount < 64) {
+            wpBounds[wpCount++] = wb;
+        }
+        if (isNamedWp && [w[(id)kCGWindowIsOnscreen] boolValue]) {
+            bool matchedDisplay = false;
+            for (uint32_t i = 0; i < count; i++) {
+                CGRect db = CGDisplayBounds(ids[i]);
+                if (fabs(wb.size.width - db.size.width) <= 4.0 &&
+                    fabs(wb.size.height - db.size.height) <= 4.0) {
+                    matchedDisplay = true;
+                    break;
+                }
+            }
+            if (!matchedDisplay) {
+                if (desc && descSz > 0) {
+                    snprintf(desc, descSz, "%s %.0fx%.0f", name.UTF8String, wb.size.width, wb.size.height);
+                }
+                mismatched = true;
                 break;
             }
         }
-        if (!matchedDisplay) {
-            if (desc && descSz > 0) {
-                snprintf(desc, descSz, "%s %.0fx%.0f", name.UTF8String, wb.size.width, wb.size.height);
+    }
+    if (!mismatched && dockWinCount > 0 && !(wpCount == 0 && count <= 1 && boot_age_sec() < 40)) {
+        for (uint32_t i = 0; i < count; i++) {
+            CGDirectDisplayID d = ids[i];
+            if (is_virtual_display(d)) continue;
+            if (CGDisplayMirrorsDisplay(d) != kCGNullDirectDisplay) continue;
+            CGRect db = CGDisplayBounds(d);
+            if (db.size.width < 100.0 || db.size.height < 100.0) continue;
+            bool covered = false;
+            for (int j = 0; j < wpCount; j++) {
+                if (fabs(wpBounds[j].origin.x - db.origin.x) <= 4.0 &&
+                    fabs(wpBounds[j].origin.y - db.origin.y) <= 4.0 &&
+                    fabs(wpBounds[j].size.width - db.size.width) <= 4.0 &&
+                    fabs(wpBounds[j].size.height - db.size.height) <= 4.0) {
+                    covered = true;
+                    break;
+                }
             }
-            mismatched = true;
-            break;
+            if (!covered) {
+                if (desc && descSz > 0) {
+                    snprintf(desc, descSz, "missing %s 0x%x (%.0f,%.0f %.0fx%.0f)",
+                             CGDisplayIsBuiltin(d) ? "builtin" : "external",
+                             (unsigned)d, db.origin.x, db.origin.y, db.size.width, db.size.height);
+                }
+                mismatched = true;
+                break;
+            }
         }
     }
     CFRelease(arr);
@@ -1201,6 +1265,7 @@ static void check_display_modes(bool fromCallback) {
             set_timer_interval(100);
         }
         if (curGuiUid >= 500 && !g_blanked_by_daemon && !g_clamshell_disabled &&
+            !g_system_sleeping && now >= (g_sleep_wake_grace_until - 3.0) &&
             g_wall_mismatch_heals < 2 && now < g_wall_check_until) {
             char mmDesc[96] = "";
             if (dock_has_mismatched_wallpaper(curGuiUid, ids, count, mmDesc, sizeof(mmDesc))) {
@@ -2008,15 +2073,20 @@ static void on_system_power_event(void *refcon, io_service_t service, natural_t 
                 IOAllowPowerChange(g_pm_root_port, (long)messageArgument);
             }
             break;
-        case kIOMessageSystemHasPoweredOn:
+        case kIOMessageSystemHasPoweredOn: {
+            const double wakeNow = monotonic_now();
             g_system_sleeping = false;
             g_last_promo_ac = -1;
             g_power_source_dirty = true;
-            g_sleep_wake_grace_until = monotonic_now() + 6.0;
+            g_sleep_wake_grace_until = wakeNow + 6.0;
+            g_wall_mismatch_heals = 0;
+            g_wall_mismatch_since = 0.0;
+            if (wakeNow + 25.0 > g_wall_check_until) g_wall_check_until = wakeNow + 25.0;
             g_cg_fail_streak = 0;
             dlog("pm: HasPoweredOn -> scheduling hotplug/mode burst");
             schedule_hotplug_burst("system wake");
             break;
+        }
         default:
             break;
     }
